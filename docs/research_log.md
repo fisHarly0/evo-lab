@@ -1015,7 +1015,7 @@ Cycle 16 在预注册新种子 `1101..1105` 的 `ramped_full_bc45` 上发现 `d4
 - **假说被强力证实，`blind` 垄断被正式打破**：
   1. **高维干扰证伪了“感知无用论”**：把化学素与视觉通道全部剥离、仅保留 3 维资源传感器（`res_only`）后，不仅不再像 `full_ctrnn` 那样早代崩溃或高举误咬（`full_ctrnn` `void_bite` 竟漂移至 `0.226~0.545`），而且在 `s1201, s1202` 活下来的 `full_ctrnn` 对决中以 **`0.979~0.993`（12/12 全胜）碾压了 `full_ctrnn`**。
   2. **仅凭单点资源浓度通道（`ortho_only`, `1` 维外感）就打破了 `blind` 的历史不败金身**：`ortho_only` 在 `grazers_only` 以 `7/9`（`0.6456`）、在 `mixed_all` 以 `8/9`（`0.6561`）正面击败 `blind`；`res_only` 同样以 `0.5614 / 0.5747` 小幅领先 `blind`。其中 `ortho_only` 2/3 种子自发进化出“在富区降速、在贫瘠区加速”的负向正交趋性（`delta_thrust = -0.0566, -0.0574, p < 10^-35`）。
-- **转向 Cycle 19（热力学 Sit-and-Brake 放大区）**：`Cycle 18` 仍保持 `basal=0.015? / move=0.08`，`blind` 靠常速漫游在荒漠仍有韧性。接下来进入 `Cycle 19`：大幅压低基础代谢（`basal_cost_coeff=0.008`）、提高移动能耗（`move_cost_coeff=0.14`）并采用 `desert_zero_clamp=0.0, oasis_desert_floor=0.0, oasis_sharpness=6.0, resource_carrying_cap=18.0, oasis_drift_period=4000.0, sensor_dist_add=14.0`，检验“在绿洲内刹车停驻、漂移失绿洲后立刻高速逃离（Sit-and-Brake）”能否把闭环感知对 `blind` 的优势进一步扩大到压倒性水平。
+- **转向 Cycle 19（热力学 Sit-and-Brake 放大区）**：`Cycle 18` 仍保持 `basal_cost_coeff=0.025 / move_cost_coeff=0.08`，`blind` 靠常速漫游在荒漠仍有韧性。接下来进入 `Cycle 19`：大幅压低基础代谢（`basal_cost_coeff=0.008`）、提高移动能耗（`move_cost_coeff=0.14`）并采用 `desert_zero_clamp=0.0, oasis_desert_floor=0.0, oasis_sharpness=6.0, resource_carrying_cap=18.0, oasis_drift_period=4000.0, sensor_dist_add=14.0`，检验“在绿洲内刹车停驻、漂移失绿洲后立刻高速逃离（Sit-and-Brake）”能否把闭环感知对 `blind` 的优势进一步扩大到压倒性水平。
 
 
 ---
@@ -1164,8 +1164,10 @@ python -m evo_lab.run --experiment exp1a --ticks 50000 --seed 1404 \
   - `energy_residual=-0.039453`, `rel_energy_residual=-5.18e-06`；全部 200 行 `metrics.jsonl` 的 `max_abs_rel_energy_residual = 9.595e-06 < 1e-4`。
   - `hue_species_dist=0.1746` 与中性参照 `neu_species_dist=0.2035` 相近，`hue_alpha_corr=0.4430` 仍低于 `neutral_hue_alpha_corr=0.5957`。
 - **Arena 与 CIC**：
-  - `Arena Forage`：`mean_time_in_island` 从 `gen0=0.0663` 升至 `evolved=0.1104`（绿洲驻留率 **1.67×**），但因总体降低推力节流，`mean_food_eaten` 为 `gen0=43.24 vs evolved=41.04`；`Plume delta_dist`：`gen0=24.18 vs evolved=35.51`。
-  - `CIC`：`valid=True, n=128, l2_c1=0.2343, bias_c1=-0.0001 (p=0.9832), l2_c2=0.2067, bias_c2=0.0246 (p=5.884e-17)`（注：因 `obs_channel_mask=3` 屏蔽了 `[3:9]` 化学传感器通道，该项仅记录工具链原始读数，不作为化学通信证据）。
+  - 初始 `c06ac42` 原始输出（事后审计发现该版本 `cic.py` 与 `arena.py` 尚未同步接入 `obs_channel_mask`，导致未受选的 `[1:21]` 权重被喂入左右梯度与化学羽流）：`Arena Forage` `mean_time_in_island` `gen0=0.0663 vs evolved=0.1104`，`mean_food_eaten` `43.24 vs 41.04`；`Plume delta_dist` `24.18 vs 35.51`；`CIC` `l2_c1=0.2343, l2_c2=0.2067, bias_c2=0.0246 (p=5.884e-17)`。
+  - **审计修复后重测（commit `d2cc009` 在 `cic.py` / `arena.py` 补全 `obs_channel_mask` 与 `sensor_blind` 屏蔽并通过本地 18/18 pytest + Colab 复核，针对同一 `checkpoint_final.npz` 重跑）**：
+    - `CIC` 伪信号彻底归零：`cic_l2_c1=0.0, cic_l2_c2=0.0, bias_c1=0.0 (p=1.0), bias_c2=0.0 (p=1.0)`。
+    - `Arena Forage`（屏蔽未训练通道干扰后真实性能全面显现）：`mean_time_in_island` 从 `gen0=0.0692` 跃升至 `evolved=0.3042`（**4.40×** 绿洲驻留），且 `mean_food_eaten` 从 `41.5912` 升至 `43.3062`；`Plume delta_dist` 为 `gen0=22.7628 vs evolved=4.6473`（仅由低基底推进速率所致）。
 - **`evaluate_visual_counterfactuals`**：
   - 食草者（`n=111`）：`void_baseline.thrust=0.3200, turn_abs=0.1679, bite=0.0`；`delta_turn_abs_rich_minus_desert = +0.08297`（`turn_abs_rich=0.2136 > desert=0.1306`），`delta_thrust_rich_minus_desert = +0.04324 (p=2.92e-34)`。
   - 捕食者（`n=35`）：`void_baseline.thrust=0.2610, turn_abs=0.1191, bite=0.9856`；`delta_turn_abs_rich_minus_desert = +0.08274`，`delta_thrust_rich_minus_desert = +0.05683 (p=4.50e-17)`。
@@ -1186,7 +1188,7 @@ Cycle 22 完整 CLI 流水线与 200 期追踪验证了该演化生态的严格�
 4. **活体轨迹中由“内能本体感觉”制造的伪外感 ARS（Cycle 21 Part 1）**：在 Cycle 21 的 500-tick 活体空间审计中，哪怕完全剥离外部传感器的 `ext_blind` 也呈现 `turn_abs_rich > turn_abs_desert`（`0.1044 > 0.0676`）与 `speed_rich < speed_desert`（`1.754 < 1.933`），原因是进食改变第 21 维内能 `e_frac` 经本体感觉反馈造成空间统计相关性；但 `ext_blind` 在受控固定内能探针下响应严格为 `0.0`，且活体耗能速度偏高导致净种群低于极简外感群（`501` vs `559`）。
 
 ### 二、经过多次证伪后依然幸存的真实规律
-1. **物种分化主因是物理体型几何而非“纯策略权衡”（Cycles 3, 7）**：即便 `gamma=1.0` 线性摄食权衡也能 `3/3` 分化出捕食者与食草者，真正驱动者是体型 `size` 优势（`freeze_size` 使捕食者坍塌至 `1.2~2.4%`）、咬合体型指数 `bite_size_exp=1.0` 与同类相残能量闭环（`disable_cannibalism=1` 直接令 `8/8` 捕食者崩至 `0~0.9%`）。
+1. **物种分化主因是物理体型几何而非“纯策略权衡”（Cycles 3, 7）**：即便 `gamma=1.0` 线性摄食权衡也能 `3/3` 分化出捕食者与食草者，真正驱动者是体型 `size` 优势（`freeze_size` 使捕食者坍塌至 `1.2~2.4%`）、超线性咬合体型指数（默认 `bite_size_exp=1.8`，降至 `1.0` 时 D 减半至 `4.3~5.5`）与同类相残能量闭环（`disable_cannibalism=1` 直接令 `8/8` 捕食者崩至 `0~0.9%`）。
 2. **咬合代价峭壁上的演化滞后环（Evolutionary Hysteresis, Cycles 9, 14–16）**：从 0 代起跑时，捕食者在 `bite_cost_coeff ≈ 0.08` 遭遇鞍结相变（`>=0.12` 时 `5/5` 灭绝）；但通过渐进梯度演化继承的已成型捕食者谱系，能 `11/11` 存活于 `bc=0.25`、并 `8/8` 稳居 `bc=0.45` 高压区。
 3. **高维感官维数诅咒 & 通道剥离打破“开环盲游不败悖论”（Cycles 10–13B, 18–21）**：24 维全传感 `full_ctrnn` 从 0 代演化时屡战屡败于 48 维无外感 `blind`（`15/15, 24/27, 18/18`），甚至在 Cycle 18–19 被极简资源通道群以 `0.978~0.993` 彻底碾压；一旦通过 `obs_channel_mask` 屏蔽化学与视觉干扰、只留极简资源通道（尤其是 1 维脚下资源 `ortho_only` 或 3 维 `res_only`），闭环个体在 Cycle 18 严酷荒漠（`0.646 / 0.656`）及 Cycle 20B 极端快漂移高移动耗能区（`N=5`: `ext_ortho_only=0.6584`, `13/15` 场胜出；`ext_res_only=0.6008`, `12/15` 场胜出）正面对决击败 `ext_blind`。Cycle 21 进一步证实其具备不对称 10% 少数派 ESS 入侵优势（`0.272 / 0.247` vs `blind` 反侵 `0.078 / 0.086`）并在 2× 快漂移未见分布（`drift=1000`）下保持 `0.644 / 0.631` 胜率。
 
