@@ -1,0 +1,217 @@
+"""Physics, conservation, determinism, slot safety, and ablation tests."""
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+
+from evo_lab.analysis.metrics import compute_ashmans_d, compute_bimodality, compute_metrics
+from evo_lab.sim.config import SimParams, WorldShape, make_preset
+from evo_lab.sim.state import max_internal_energy
+from evo_lab.sim.world import build_observations, init_world, run_chunk, step_world
+
+
+def test_energy_conservation_closed_box() -> None:
+    # Full 64x64 closed-box relative residual
+    shape = WorldShape(max_agents=256, grid_size=64, world_size=256.0)
+    params = make_preset("closed_box")
+    state = init_world(shape, params, seed=7, init_pop=64)
+    state_end, chunk_stats = run_chunk(state, params, shape, 300)
+    metrics = compute_metrics(state_end, chunk_stats, params, shape.world_size)
+    assert abs(metrics["rel_energy_residual"]) < 1e-6
+
+    # Small-scale algebraic exactness check (E_total ~ 200)
+    small_shape = WorldShape(max_agents=64, grid_size=8, world_size=64.0)
+    small_params = params._replace(resource_carrying_cap=1.0)
+    small_state = init_world(small_shape, small_params, seed=11, init_pop=16)
+    small_end, small_stats = run_chunk(small_state, small_params, small_shape, 200)
+    small_metrics = compute_metrics(small_end, small_stats, small_params, small_shape.world_size)
+    assert abs(small_metrics["energy_residual"]) < 1e-3
+    assert abs(small_metrics["rel_energy_residual"]) < 1e-5
+
+
+def test_energy_conservation_open_active() -> None:
+    shape = WorldShape(max_agents=256, grid_size=64, world_size=256.0)
+    params = make_preset("smoke")
+    state = init_world(shape, params, seed=13, init_pop=64)
+
+    total_births = 0
+    total_graze = 0.0
+    total_pred = 0.0
+    for _ in range(8):
+        state, chunk_stats = run_chunk(state, params, shape, 50)
+        total_births += int(np.sum(np.asarray(chunk_stats.births)))
+        total_graze += float(np.sum(np.asarray(chunk_stats.graze_flow)))
+        total_pred += float(np.sum(np.asarray(chunk_stats.predation_flow)))
+
+    metrics = compute_metrics(state, chunk_stats, params, shape.world_size)
+    assert abs(metrics["rel_energy_residual"]) < 1e-5
+    assert total_births > 0
+    assert total_graze > 0.0
+    assert total_pred > 0.0
+
+
+def test_determinism() -> None:
+    shape = WorldShape(max_agents=128, grid_size=32, world_size=128.0)
+    params = make_preset("exp1a")
+    s1, _ = run_chunk(init_world(shape, params, seed=99, init_pop=48), params, shape, 100)
+    s2, _ = run_chunk(init_world(shape, params, seed=99, init_pop=48), params, shape, 100)
+
+    np.testing.assert_array_equal(np.asarray(s1.alive), np.asarray(s2.alive))
+    np.testing.assert_array_equal(np.asarray(s1.pos), np.asarray(s2.pos))
+    np.testing.assert_array_equal(np.asarray(s1.energy), np.asarray(s2.energy))
+    np.testing.assert_array_equal(np.asarray(s1.body_genes), np.asarray(s2.body_genes))
+    np.testing.assert_array_equal(np.asarray(s1.grid), np.asarray(s2.grid))
+
+
+def test_reproduction_slot_safety() -> None:
+    shape = WorldShape(max_agents=128, grid_size=32, world_size=128.0)
+    params = make_preset("smoke")
+    state = init_world(shape, params, seed=5, init_pop=100)
+
+    # Give all 100 alive agents abundant energy so all 100 qualify to reproduce into 28 free slots
+    orig_ids = set(np.asarray(state.agent_id[:100], dtype=np.int32).tolist())
+    high_energy = jnp.where(state.alive, 45.0, 0.0).astype(jnp.float32)
+    state = state._replace(energy=high_energy)
+
+    next_state, stats = step_world(state, params, shape)
+    assert int(stats.births) == 28
+    assert int(stats.pop) == 128
+    assert not bool(np.isnan(np.asarray(next_state.energy)).any())
+    assert not bool(np.isnan(np.asarray(next_state.pos)).any())
+
+    final_ids = set(np.asarray(next_state.agent_id[next_state.alive], dtype=np.int32).tolist())
+    assert orig_ids.issubset(final_ids)
+    assert len(final_ids) == 128
+
+
+def test_ablation_null_control() -> None:
+    shape = WorldShape(max_agents=64, grid_size=32, world_size=128.0)
+    treat_params = make_preset("exp1b_treat")
+    null_params = make_preset("exp1b_null")
+
+    base_state = init_world(shape, treat_params, seed=21, init_pop=16)
+    # Inject strong C1 and C2 fields
+    c_fill = jnp.full((32, 32), 5.0, dtype=jnp.float32)
+    grid_with_chem = base_state.grid.at[1].set(c_fill).at[2].set(c_fill * 0.5)
+    state_with_chem = base_state._replace(grid=grid_with_chem)
+
+    n = shape.max_agents
+    dx = jnp.zeros((n, n), dtype=jnp.float32)
+    dy = jnp.zeros((n, n), dtype=jnp.float32)
+    dist = jnp.full((n, n), 100.0, dtype=jnp.float32)
+    cos_rel = jnp.zeros((n, n), dtype=jnp.float32)
+    sin_rel = jnp.zeros((n, n), dtype=jnp.float32)
+
+    obs_treat = np.asarray(build_observations(state_with_chem, treat_params, shape, dx, dy, dist, cos_rel, sin_rel))
+    obs_null = np.asarray(build_observations(state_with_chem, null_params, shape, dx, dy, dist, cos_rel, sin_rel))
+
+    assert np.mean(np.abs(obs_treat[:16, 3:9])) > 0.2
+    np.testing.assert_allclose(obs_null[:, 3:9], 0.0, atol=1e-7)
+
+    # Emission still deducts identical metabolic cost under exp1b_null
+    assert treat_params.emit_cost_coeff == null_params.emit_cost_coeff
+    s_t1, _ = step_world(state_with_chem, treat_params, shape)
+    s_n1, _ = step_world(state_with_chem, null_params, shape)
+    assert float(s_n1.cum_heat_out) > 0.0
+    assert float(s_t1.cum_heat_out) > 0.0
+
+
+def test_energy_cap_and_senescence() -> None:
+    shape = WorldShape(max_agents=64, grid_size=32, world_size=128.0)
+    params = make_preset("smoke")._replace(senescence_onset=150.0, senescence_scale=100.0)
+    state = init_world(shape, params, seed=29, init_pop=32)
+
+    total_deaths = 0
+    total_births = 0
+    for _ in range(16):
+        state, chunk_stats = run_chunk(state, params, shape, 50)
+        total_deaths += int(np.sum(np.asarray(chunk_stats.deaths)))
+        total_births += int(np.sum(np.asarray(chunk_stats.births)))
+
+    alive = np.asarray(state.alive, dtype=bool)
+    assert int(np.sum(alive)) > 0
+    assert total_deaths > 0
+    assert total_births > 0
+
+    energy_alive = np.asarray(state.energy, dtype=np.float32)[alive]
+    size_alive = np.asarray(state.body_genes, dtype=np.float32)[alive, 0]
+    e_cap = np.asarray(max_internal_energy(size_alive, params), dtype=np.float32)
+    assert bool(np.all(energy_alive <= e_cap + 1e-4))
+
+    metrics = compute_metrics(state, chunk_stats, params, shape.world_size)
+    assert abs(metrics["rel_energy_residual"]) < 1e-5
+
+
+def test_ashmans_d_unimodal_vs_bimodal() -> None:
+    rng = np.random.default_rng(123)
+    unimodal_narrow = np.clip(rng.normal(0.05, 0.02, size=500), 0.0, 1.0)
+    assert compute_ashmans_d(unimodal_narrow) == 0.0
+
+    unimodal_broad = np.clip(rng.normal(0.5, 0.15, size=500), 0.0, 1.0)
+    assert compute_ashmans_d(unimodal_broad) == 0.0
+
+    bimodal = np.concatenate([
+        np.clip(rng.normal(0.10, 0.05, size=250), 0.0, 1.0),
+        np.clip(rng.normal(0.80, 0.05, size=250), 0.0, 1.0),
+    ])
+    d_bi, gap_bi = compute_bimodality(bimodal)
+    assert d_bi > 2.5
+    assert gap_bi > 0.5
+
+
+def test_hue_inheritance_and_vision() -> None:
+    shape = WorldShape(max_agents=8, grid_size=16, world_size=128.0)
+    params = make_preset("smoke")
+    state = init_world(shape, params, seed=31, init_pop=3)
+
+    # Place agent 0 at (50, 50) facing +x (heading=0); agent 1 (same hue=0.35) & agent 2 (opposite hue=0.85) ahead
+    pos = state.pos.at[0].set(jnp.array([50.0, 50.0])).at[1].set(jnp.array([62.0, 50.0])).at[2].set(jnp.array([65.0, 56.0]))
+    heading = state.heading.at[0].set(0.0)
+    body = state.body_genes.at[0, 3].set(0.35).at[1, 3].set(0.35).at[2, 3].set(0.85)
+    test_state = state._replace(pos=pos, heading=heading, body_genes=body)
+
+    dx = test_state.pos[None, :, 0] - test_state.pos[:, None, 0]
+    dy = test_state.pos[None, :, 1] - test_state.pos[:, None, 1]
+    dist = jnp.sqrt(jnp.maximum(dx * dx + dy * dy, 1e-8))
+    fwd_x = jnp.cos(test_state.heading)
+    fwd_y = jnp.sin(test_state.heading)
+    cos_rel = (dx * fwd_x[:, None] + dy * fwd_y[:, None]) / dist
+    sin_rel = (-dx * fwd_y[:, None] + dy * fwd_x[:, None]) / dist
+
+    obs = np.asarray(build_observations(test_state, params, shape, dx, dy, dist, cos_rel, sin_rel))
+    # Center sector: obs[0, 9..12] -> [inv_d, rel_sz, same_color, other_hue_cos]
+    assert obs[0, 11] > 0.99  # agent 1 has identical hue -> cos(0) = +1.0
+    # Left sector (+21.8 deg? Wait: 65-50=15, 56-50=6 -> atan2(6,15)=21.8 deg < 30 deg, so place agent 2 at +45 deg!)
+    pos2 = pos.at[2].set(jnp.array([60.0, 60.0]))
+    dx2 = pos2[None, :, 0] - pos2[:, None, 0]
+    dy2 = pos2[None, :, 1] - pos2[:, None, 1]
+    dist2 = jnp.sqrt(jnp.maximum(dx2 * dx2 + dy2 * dy2, 1e-8))
+    cos_rel2 = (dx2 * fwd_x[:, None] + dy2 * fwd_y[:, None]) / dist2
+    sin_rel2 = (-dx2 * fwd_y[:, None] + dy2 * fwd_x[:, None]) / dist2
+    obs2 = np.asarray(build_observations(test_state._replace(pos=pos2), params, shape, dx2, dy2, dist2, cos_rel2, sin_rel2))
+    # Left sector: obs[0, 13..16] -> [inv_d, rel_sz, same_color, other_hue_cos]
+    assert obs2[0, 15] < -0.99  # agent 2 has +0.5 opposite hue -> cos(pi) = -1.0
+
+    # Verify hue mutation stays wrapped in [0, 1)
+    high_e = jnp.where(state.alive, 45.0, 0.0).astype(jnp.float32)
+    s_rep, _ = step_world(state._replace(energy=high_e, body_genes=body.at[0, 3].set(0.99)), params, shape)
+    hues = np.asarray(s_rep.body_genes[s_rep.alive, 3])
+    assert bool(np.all((hues >= 0.0) & (hues < 1.0)))
+
+
+def test_drifting_oasis_conservation() -> None:
+    shape = WorldShape(max_agents=128, grid_size=32, world_size=128.0)
+    params = make_preset("smoke")._replace(
+        oasis_drift_period=400.0,
+        oasis_season_period=200.0,
+        oasis_season_amp=0.30,
+    )
+    s0 = init_world(shape, params, seed=37, init_pop=48)
+    cap0 = np.asarray(s0.carrying_cap)
+
+    s1, stats = run_chunk(s0, params, shape, 200)
+    cap1 = np.asarray(s1.carrying_cap)
+    assert float(np.max(np.abs(cap1 - cap0))) > 0.5
+
+    metrics = compute_metrics(s1, stats, params, shape.world_size)
+    assert abs(metrics["rel_energy_residual"]) < 1e-5

@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>evo-lab // Emergence Microscope</title>
+  </head>
+  <body>
+    <div id="app">
+      <header class="topbar">
+        <div class="brand">
+          <span class="dot"></span>
+          <span class="title">evo-lab // emergence microscope</span>
+          <span id="run-badge" class="badge">loading...</span>
+        </div>
+        <div class="controls">
+          <div class="tab-group">
+            <button id="tab-world" type="button" class="tab-btn active">World Microscope</button>
+            <button id="tab-arena" type="button" class="tab-btn">Gen-0 vs Evolved Arena</button>
+          </div>
+          <label class="file-btn">
+            Load Run Folder
+            <input id="folder-input" type="file" webkitdirectory multiple hidden />
+          </label>
+          <button id="btn-play" type="button">Play</button>
+          <label class="inline-ctrl">
+            Speed
+            <select id="speed-select">
+              <option value="0.5">0.5x</option>
+              <option value="1" selected>1x</option>
+              <option value="2">2x</option>
+              <option value="4">4x</option>
+              <option value="8">8x</option>
+            </select>
+          </label>
+          <input id="scrubber" type="range" min="0" max="0" value="0" />
+          <span id="tick-readout" class="mono">tick 0 / 0</span>
+        </div>
+      </header>
+
+      <main class="grid-layout">
+        <!-- Panel 1: 2D World Viewport -->
+        <section class="panel world-panel">
+          <div class="panel-head">
+            <span>1. World Viewport</span>
+            <div class="toggles">
+              <label><input id="chk-r" type="checkbox" checked /> R (Resource)</label>
+              <label><input id="chk-c1" type="checkbox" checked /> C1</label>
+              <label><input id="chk-c2" type="checkbox" checked /> C2</label>
+              <label><input id="chk-trails" type="checkbox" checked /> Trails</label>
+              <label><input id="chk-radar" type="checkbox" checked /> Radar</label>
+              <select id="color-mode">
+                <option value="alpha" selected>Color: trophic_alpha</option>
+                <option value="hue">Color: body_hue (evolved)</option>
+                <option value="clade">Color: clade_id</option>
+              </select>
+              <button id="btn-reset-view" type="button">Reset View</button>
+              <button id="btn-pick-alive" type="button">Pick Alive</button>
+            </div>
+          </div>
+          <div class="canvas-wrap">
+            <canvas id="world-canvas" width="760" height="760"></canvas>
+            <div id="world-overlay" class="overlay-hint mono">Click agent to dissect • Wheel zoom • Drag pan</div>
+          </div>
+        </section>
+
+        <!-- Right column: Dissector + Phase Space -->
+        <aside class="side-col">
+          <!-- Panel 3: Agent Dissector -->
+          <section class="panel dissector-panel">
+            <div class="panel-head">
+              <span>3. Agent Dissector</span>
+              <span id="agent-id-badge" class="mono muted">none selected</span>
+            </div>
+            <div id="dissector-body" class="dissector-body">
+              <p class="muted">Click any agent in the World Viewport or click "Pick Alive" to inspect its genome, CTRNN hidden state, and ancestry.</p>
+            </div>
+          </section>
+
+          <!-- Panel 4: Trait Phase Space -->
+          <section class="panel phase-panel">
+            <div class="panel-head">
+              <span>4. Trait Phase Space (size × trophic_alpha)</span>
+              <span id="phase-stats" class="mono muted">D=0.00</span>
+            </div>
+            <canvas id="phase-canvas" width="420" height="260"></canvas>
+          </section>
+        </aside>
+
+        <!-- Panel 2: Macro Telemetry Strip -->
+        <section class="panel telemetry-panel">
+          <div class="panel-head">
+            <span>2. Macro Telemetry &amp; Causal Diagnostics</span>
+            <div class="telemetry-badges">
+              <span id="energy-badge" class="badge ok mono">ΔE/E₀: --</span>
+              <span id="cic-badge" class="badge mono">CIC: --</span>
+            </div>
+          </div>
+          <div class="telemetry-grid">
+            <div class="chart-box">
+              <div class="chart-title">Population &amp; Graze/Predation Flux</div>
+              <canvas id="chart-pop" width="400" height="150"></canvas>
+            </div>
+            <div class="chart-box">
+              <div class="chart-title">Trophic α Temporal Heatmap (20 bins)</div>
+              <canvas id="chart-alpha" width="400" height="150"></canvas>
+            </div>
+            <div class="chart-box">
+              <div class="chart-title">Chemical Emission &amp; Mutual Info I(C; R/Pred)</div>
+              <canvas id="chart-chem" width="400" height="150"></canvas>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- Controlled Side-by-Side Arena Comparison View -->
+      <section id="arena-view" class="arena-layout hidden">
+        <div class="panel arena-toolbar">
+          <div class="panel-head">
+            <span>Controlled Arena Comparison: Gen-0 Random Ancestors vs Evolved Population</span>
+            <div class="controls">
+              <select id="arena-scenario">
+                <option value="forage" selected>Scenario: Foraging Food Island</option>
+                <option value="plume">Scenario: Chemical Plume (C1)</option>
+              </select>
+              <button id="arena-play" type="button">Play Arena</button>
+              <input id="arena-scrubber" type="range" min="0" max="60" value="0" />
+              <span id="arena-tick" class="mono">step 0 / 120</span>
+              <span id="arena-delta-badge" class="badge mono">--</span>
+            </div>
+          </div>
+        </div>
+        <div class="arena-grid">
+          <section class="panel">
+            <div class="panel-head">
+              <span>Gen 0 — Random Ancestors</span>
+              <span id="arena-stat-gen0" class="mono muted">--</span>
+            </div>
+            <div class="canvas-wrap">
+              <canvas id="arena-canvas-gen0" width="520" height="520"></canvas>
+            </div>
+          </section>
+          <section class="panel">
+            <div class="panel-head">
+              <span>Evolved Population</span>
+              <span id="arena-stat-evo" class="mono muted">--</span>
+            </div>
+            <div class="canvas-wrap">
+              <canvas id="arena-canvas-evo" width="520" height="520"></canvas>
+            </div>
+          </section>
+        </div>
+      </section>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

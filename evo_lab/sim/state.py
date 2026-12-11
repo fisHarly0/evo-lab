@@ -1,0 +1,61 @@
+"""Pure NamedTuple PyTree state definitions and physiological energy formulas."""
+
+from typing import NamedTuple
+import jax.numpy as jnp
+
+from evo_lab.sim.config import SimParams
+
+
+class WorldState(NamedTuple):
+    """Complete simulation state stored entirely on accelerator."""
+
+    # Per-agent buffers [max_agents, ...]
+    alive: jnp.ndarray          # bool [N]
+    agent_id: jnp.ndarray       # int32 [N]
+    parent_id: jnp.ndarray      # int32 [N]
+    birth_tick: jnp.ndarray     # int32 [N]
+    clade_id: jnp.ndarray       # int32 [N]
+    pos: jnp.ndarray            # float32 [N, 2]
+    vel: jnp.ndarray            # float32 [N, 2]
+    heading: jnp.ndarray        # float32 [N]
+    energy: jnp.ndarray         # float32 [N] (internal energy)
+    body_genes: jnp.ndarray     # float32 [N, 4] -> [size, trophic_alpha, repro_share, body_hue]
+    brain_weights: jnp.ndarray  # float32 [N, P]
+    hidden: jnp.ndarray         # float32 [N, H]
+    last_actions: jnp.ndarray   # float32 [N, 5]
+    last_bite_target_id: jnp.ndarray  # int32 [N] (0 if no hit)
+
+    # Eulerian fields [3, G, G]: 0=Resource R, 1=Chemical C1, 2=Chemical C2
+    grid: jnp.ndarray           # float32 [3, G, G]
+    carrying_cap: jnp.ndarray   # float32 [G, G]
+
+    # Thermodynamic accounting & RNG scalars
+    tick: jnp.ndarray                  # int32 ()
+    next_agent_id: jnp.ndarray         # int32 ()
+    cum_solar_in: jnp.ndarray          # float32 ()
+    cum_heat_out: jnp.ndarray          # float32 ()
+    initial_total_energy: jnp.ndarray  # float32 ()
+    rng_key: jnp.ndarray               # PRNG key
+
+
+class StepStats(NamedTuple):
+    """Per-step ecological flow statistics returned by lax.scan."""
+
+    pop: jnp.ndarray
+    graze_flow: jnp.ndarray
+    predation_flow: jnp.ndarray
+    births: jnp.ndarray
+    deaths: jnp.ndarray
+    mean_emit_c1: jnp.ndarray
+    mean_emit_c2: jnp.ndarray
+    energy_residual: jnp.ndarray
+
+
+def structural_energy(size: jnp.ndarray, params: SimParams) -> jnp.ndarray:
+    """Structural biomass energy embedded in an agent's body."""
+    return params.structural_energy_per_mass * (size * size)
+
+
+def max_internal_energy(size: jnp.ndarray, params: SimParams) -> jnp.ndarray:
+    """Maximum internal energy storage capacity scaling with body mass."""
+    return params.max_internal_energy_per_mass * (size * size)

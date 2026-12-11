@@ -1,0 +1,220 @@
+"""Ecological metrics, bimodal speciation tests, and MODES-inspired phylogeny stats."""
+
+from typing import Any
+import numpy as np
+
+from evo_lab.sim.config import SimParams
+from evo_lab.sim.state import StepStats, WorldState, structural_energy
+
+
+def compute_bimodality(values: np.ndarray) -> tuple[float, float]:
+    """Compute gated Ashman's D and centroid gap (0.0 D for unimodal/flat distributions)."""
+    if values.size < 4 or float(np.std(values)) < 1e-6:
+        return 0.0, 0.0
+
+    # Initialize two centroids at 25th and 75th percentiles
+    c1, c2 = np.percentile(values, [25.0, 75.0])
+    if abs(c2 - c1) < 1e-6:
+        c1, c2 = float(np.min(values)), float(np.max(values))
+    for _ in range(15):
+        assign = np.abs(values - c2) < np.abs(values - c1)
+        if np.sum(~assign) < 2 or np.sum(assign) < 2:
+            return 0.0, 0.0
+        new_c1 = float(np.mean(values[~assign]))
+        new_c2 = float(np.mean(values[assign]))
+        if abs(new_c1 - c1) < 1e-6 and abs(new_c2 - c2) < 1e-6:
+            break
+        c1, c2 = new_c1, new_c2
+
+    if c1 > c2:
+        c1, c2 = c2, c1
+        assign = ~assign
+
+    g1 = values[~assign]
+    g2 = values[assign]
+    if g1.size < 2 or g2.size < 2:
+        return 0.0, 0.0
+
+    gap = abs(c2 - c1)
+    min_frac = min(g1.size, g2.size) / float(values.size)
+    if gap < 0.15 or min_frac < 0.05:
+        return 0.0, float(gap)
+
+    # Valley depth gate on 10 bins spanning [c1, c2]
+    hist, _ = np.histogram(values, bins=10, range=(c1, c2))
+    peak_low = int(np.max(hist[:3]))
+    peak_high = int(np.max(hist[-3:]))
+    valley = int(np.min(hist[2:-2]))
+    if peak_low <= 0 or peak_high <= 0 or valley >= 0.75 * min(peak_low, peak_high):
+        return 0.0, float(gap)
+
+    var1 = float(np.var(g1))
+    var2 = float(np.var(g2))
+    denom = np.sqrt(var1 + var2 + 1e-8)
+    return float(np.sqrt(2.0) * gap / denom), float(gap)
+
+
+def compute_ashmans_d(values: np.ndarray) -> float:
+    """Compute gated Ashman's D for bimodal separation."""
+    d, _ = compute_bimodality(values)
+    return d
+
+
+def _binned_mutual_info(x: np.ndarray, y: np.ndarray, bins: int = 8) -> float:
+    """Discrete mutual information I(X; Y) in nats over flattened grid fields."""
+    xf = x.ravel().astype(np.float64)
+    yf = y.ravel().astype(np.float64)
+    if xf.size == 0 or float(np.std(xf)) < 1e-9 or float(np.std(yf)) < 1e-9:
+        return 0.0
+
+    x_edges = np.linspace(float(np.min(xf)), float(np.max(xf)) + 1e-9, bins + 1)
+    y_edges = np.linspace(float(np.min(yf)), float(np.max(yf)) + 1e-9, bins + 1)
+    joint, _, _ = np.histogram2d(xf, yf, bins=[x_edges, y_edges])
+    total = float(np.sum(joint))
+    if total <= 0.0:
+        return 0.0
+
+    pxy = joint / total
+    px = np.sum(pxy, axis=1, keepdims=True)
+    py = np.sum(pxy, axis=0, keepdims=True)
+    mask = pxy > 0.0
+    mi = float(np.sum(pxy[mask] * np.log(pxy[mask] / (px * py)[mask])))
+    return max(0.0, mi)
+
+
+def compute_metrics(
+    state: WorldState,
+    chunk_stats: StepStats,
+    params: SimParams,
+    world_size: float,
+) -> dict[str, Any]:
+    """Compute host-side summary metrics for one simulation interval."""
+    alive = np.asarray(state.alive, dtype=bool)
+    pop = int(np.sum(alive))
+    grid = np.asarray(state.grid, dtype=np.float32)
+    g = grid.shape[1]
+
+    r_grid = grid[0]
+    c1_grid = grid[1]
+    c2_grid = grid[2]
+
+    body = np.asarray(state.body_genes, dtype=np.float32)
+    energy = np.asarray(state.energy, dtype=np.float32)
+    tick = int(state.tick)
+
+    grid_energy = float(np.sum(r_grid.astype(np.float64)))
+    if pop > 0:
+        size_alive = body[alive, 0]
+        alpha_alive = body[alive, 1]
+        hue_alive = body[alive, 3]
+        struct_alive = np.asarray(structural_energy(size_alive, params), dtype=np.float64)
+        agent_energy = float(np.sum(energy[alive].astype(np.float64) + struct_alive))
+
+        alpha_mean = float(np.mean(alpha_alive))
+        alpha_std = float(np.std(alpha_alive))
+        hist_counts, _ = np.histogram(alpha_alive, bins=20, range=(0.0, 1.0))
+        alpha_hist = (hist_counts / float(pop)).tolist()
+        ashmans_d, alpha_gap = compute_bimodality(alpha_alive)
+        frac_grazer = float(np.mean(alpha_alive < 0.25))
+        frac_predator = float(np.mean(alpha_alive > 0.65))
+        size_mean = float(np.mean(size_alive))
+        size_std = float(np.std(size_alive))
+
+        # Circular hue diversity and hue-trophic correlation
+        hue_angles = 2.0 * np.pi * hue_alive
+        hue_diversity = float(1.0 - np.abs(np.mean(np.exp(1j * hue_angles))))
+        if float(np.std(alpha_alive)) > 1e-6 and float(np.std(hue_alive)) > 1e-6:
+            c_h = np.cos(hue_angles)
+            s_h = np.sin(hue_angles)
+            r_cos = abs(float(np.corrcoef(c_h, alpha_alive)[0, 1])) if float(np.std(c_h)) > 1e-6 else 0.0
+            r_sin = abs(float(np.corrcoef(s_h, alpha_alive)[0, 1])) if float(np.std(s_h)) > 1e-6 else 0.0
+            hue_alpha_corr = float(np.clip(max(r_cos, r_sin), 0.0, 1.0))
+        else:
+            hue_alpha_corr = 0.0
+
+        # MODES-inspired phylogeny & trait divergence
+        clades_alive = np.asarray(state.clade_id, dtype=np.int32)[alive]
+        _, clade_counts = np.unique(clades_alive, return_counts=True)
+        active_clades = int(clade_counts.size)
+        probs = clade_counts / float(pop)
+        clade_entropy = float(-np.sum(probs * np.log(probs + 1e-12)))
+
+        births_tick = np.asarray(state.birth_tick, dtype=np.int32)[alive]
+        mean_age = float(np.mean(np.maximum(0, tick - births_tick)))
+        trait_shift = float(
+            np.mean(np.sqrt((size_alive - 2.0) ** 2 + (alpha_alive - 0.05) ** 2))
+        )
+
+        # Predator spatial density field for mutual information
+        pos_alive = np.asarray(state.pos, dtype=np.float32)[alive]
+        cell_size = world_size / g
+        gx = np.floor(pos_alive[:, 0] / cell_size).astype(np.int32) % g
+        gy = np.floor(pos_alive[:, 1] / cell_size).astype(np.int32) % g
+        pred_field = np.zeros((g, g), dtype=np.float32)
+        np.add.at(pred_field, (gy, gx), np.where(alpha_alive > 0.5, 1.0, 0.0))
+    else:
+        agent_energy = 0.0
+        alpha_mean = 0.0
+        alpha_std = 0.0
+        alpha_hist = [0.0] * 20
+        ashmans_d = 0.0
+        alpha_gap = 0.0
+        frac_grazer = 0.0
+        frac_predator = 0.0
+        size_mean = 0.0
+        size_std = 0.0
+        hue_diversity = 0.0
+        hue_alpha_corr = 0.0
+        active_clades = 0
+        clade_entropy = 0.0
+        mean_age = 0.0
+        trait_shift = 0.0
+        pred_field = np.zeros((g, g), dtype=np.float32)
+
+    total_energy = grid_energy + agent_energy
+    cum_solar = float(state.cum_solar_in)
+    cum_heat = float(state.cum_heat_out)
+    init_e = float(state.initial_total_energy)
+    energy_residual = total_energy - init_e - cum_solar + cum_heat
+    rel_energy_residual = energy_residual / max(init_e, 1e-6)
+
+    graze_flow = float(np.sum(np.asarray(chunk_stats.graze_flow)))
+    predation_flow = float(np.sum(np.asarray(chunk_stats.predation_flow)))
+    predation_ratio = predation_flow / (graze_flow + predation_flow + 1e-8)
+
+    return {
+        "tick": tick,
+        "pop": pop,
+        "total_energy": total_energy,
+        "grid_energy": grid_energy,
+        "agent_energy": agent_energy,
+        "energy_residual": energy_residual,
+        "rel_energy_residual": rel_energy_residual,
+        "alpha_mean": alpha_mean,
+        "alpha_std": alpha_std,
+        "alpha_hist": alpha_hist,
+        "ashmans_d": ashmans_d,
+        "alpha_gap": alpha_gap,
+        "frac_grazer": frac_grazer,
+        "frac_predator": frac_predator,
+        "size_mean": size_mean,
+        "size_std": size_std,
+        "hue_diversity": hue_diversity,
+        "hue_alpha_corr": hue_alpha_corr,
+        "oasis_phase": float((tick / params.oasis_drift_period) % 1.0) if params.oasis_drift_period > 0.0 else 0.0,
+        "graze_flow": graze_flow,
+        "predation_flow": predation_flow,
+        "predation_ratio": predation_ratio,
+        "births": int(np.sum(np.asarray(chunk_stats.births))),
+        "deaths": int(np.sum(np.asarray(chunk_stats.deaths))),
+        "mean_emit_c1": float(np.mean(np.asarray(chunk_stats.mean_emit_c1))),
+        "mean_emit_c2": float(np.mean(np.asarray(chunk_stats.mean_emit_c2))),
+        "mi_c1_resource": _binned_mutual_info(c1_grid, r_grid),
+        "mi_c2_resource": _binned_mutual_info(c2_grid, r_grid),
+        "mi_c1_predator": _binned_mutual_info(c1_grid, pred_field),
+        "mi_c2_predator": _binned_mutual_info(c2_grid, pred_field),
+        "active_clades": active_clades,
+        "clade_shannon_entropy": clade_entropy,
+        "mean_age": mean_age,
+        "mean_trait_shift": trait_shift,
+    }
