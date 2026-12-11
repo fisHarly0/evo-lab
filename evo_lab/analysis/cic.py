@@ -98,6 +98,14 @@ def _rollout_isolated_agents(
             [r_vals, c1_vals, c2_vals, vision_zeros, jnp.stack([e_frac, speed, bias], axis=-1)],
             axis=-1,
         )
+        m_res = jnp.array([1.0] * 3 + [0.0] * 18 + [1.0] * 3, dtype=jnp.float32)
+        m_vis = jnp.array([0.0] * 9 + [1.0] * 12 + [1.0] * 3, dtype=jnp.float32)
+        m_orth = jnp.array([1.0] + [0.0] * 20 + [1.0] * 3, dtype=jnp.float32)
+        m_blind = jnp.array([0.0] * 21 + [1.0] * 3, dtype=jnp.float32)
+        obs = jnp.where(params.obs_channel_mask == 1, obs * m_res[None, :], obs)
+        obs = jnp.where(params.obs_channel_mask == 2, obs * m_vis[None, :], obs)
+        obs = jnp.where(params.obs_channel_mask == 3, obs * m_orth[None, :], obs)
+        obs = jnp.where(params.sensor_blind == 1, obs * m_blind[None, :], obs)
 
         actions, hidden_next = jax.vmap(
             lambda o, h, wt: forward_brain(

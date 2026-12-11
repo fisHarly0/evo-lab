@@ -419,3 +419,10 @@ def test_obs_channel_mask_and_zero_desert_clamp() -> None:
     )
     assert float(np.max(np.abs(obs_ortho[alive, 0]))) > 0.0
 
+    from evo_lab.analysis.cic import evaluate_cic
+
+    cic_masked = evaluate_cic(s1, p0._replace(obs_channel_mask=3), shape, n_trials=16, horizon=10)
+    assert cic_masked["valid"] is True
+    assert float(cic_masked["cic_l2_c1"]) == 0.0
+    assert float(cic_masked["cic_l2_c2"]) == 0.0
+
