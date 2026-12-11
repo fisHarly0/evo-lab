@@ -74,6 +74,9 @@ class SimParams(NamedTuple):
     hue_abs_scale: float = 1.0
     freeze_size: int = 0
     freeze_brain: int = 0
+    disable_cannibalism: int = 0
+    sensor_blind: int = 0
+    memoryless_brain: int = 0
     closed_box: int = 0
 
 

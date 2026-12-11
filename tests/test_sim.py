@@ -301,3 +301,67 @@ def test_neutral_tag_and_ablation_switches() -> None:
     assert abs(m["rel_energy_residual"]) < 1e-5
     assert "neutral_hue_diversity" in m
     assert "neutral_hue_alpha_corr" in m
+
+
+def test_cannibalism_blind_and_memoryless_switches() -> None:
+    from evo_lab.sim.brain import brain_param_count
+    from evo_lab.sim.world import compute_total_energy
+
+    shape = WorldShape(max_agents=8, grid_size=16, world_size=128.0)
+    params = make_preset("closed_box")
+    s0 = init_world(shape, params, seed=61, init_pop=3)
+
+    n_params = brain_param_count(shape.obs_dim, shape.hidden_dim, shape.act_dim)
+    w = np.zeros((shape.max_agents, n_params), dtype=np.float32)
+    w[0, n_params - shape.act_dim + 2] = 5.0  # predator 0 bites strongly
+    # Set nonzero W_out so nonzero hidden state actually affects actions unless memoryless_brain=1
+    w_out_offset = shape.obs_dim * shape.hidden_dim + shape.hidden_dim * shape.hidden_dim + 2 * shape.hidden_dim
+    w[0, w_out_offset + 1] = 3.0  # h0 -> turn
+
+    # Place predator 0 facing predator 1 (at 52,50) AND grazer 2 (at 53.5,50)
+    pos = s0.pos.at[0].set(jnp.array([50.0, 50.0])).at[1].set(jnp.array([52.0, 50.0])).at[2].set(jnp.array([53.5, 50.0]))
+    heading = s0.heading.at[0].set(0.0)
+    body = (
+        s0.body_genes.at[0, 0].set(3.0).at[0, 1].set(0.95)
+        .at[1, 0].set(2.5).at[1, 1].set(0.90)
+        .at[2, 0].set(1.5).at[2, 1].set(0.05)
+    )
+    energy = s0.energy.at[0].set(10.0).at[1].set(0.5).at[2].set(0.5)
+    hidden = s0.hidden.at[0].set(jnp.ones((shape.hidden_dim,), dtype=jnp.float32) * 0.8)
+    s_custom = s0._replace(pos=pos, heading=heading, body_genes=body, energy=energy, brain_weights=jnp.asarray(w), hidden=hidden)
+    s_custom = s_custom._replace(initial_total_energy=compute_total_energy(s_custom, params))
+
+    # 1. With disable_cannibalism=1, predator 0 skips predator 1 and lethally bites grazer 2 instead!
+    p_nocann = params._replace(disable_cannibalism=1)
+    s1, st1 = step_world(s_custom, p_nocann, shape)
+    assert bool(s1.alive[1]) is True
+    assert bool(s1.alive[2]) is False
+    assert float(st1.predation_flow) > 1.0
+    m_pre = compute_metrics(s_custom, st1, p_nocann, shape.world_size)
+    assert 0.0 <= m_pre["hue_species_dist"] <= 0.5
+    assert 0.0 <= m_pre["neu_species_dist"] <= 0.5
+    m1 = compute_metrics(s1, st1, p_nocann, shape.world_size)
+    assert abs(m1["rel_energy_residual"]) < 1e-5
+    assert m1["hue_species_dist"] == -1.0  # grazer 2 died so only predators remain
+
+    # 2. sensor_blind=1 zeroes obs[:, :21] while leaving proprioception intact
+    n = shape.max_agents
+    dx = jnp.zeros((n, n), dtype=jnp.float32)
+    dy = jnp.zeros((n, n), dtype=jnp.float32)
+    dist = jnp.full((n, n), 10.0, dtype=jnp.float32)
+    cos_rel = jnp.ones((n, n), dtype=jnp.float32)
+    sin_rel = jnp.zeros((n, n), dtype=jnp.float32)
+    obs_blind = np.asarray(build_observations(s_custom, params._replace(sensor_blind=1), shape, dx, dy, dist, cos_rel, sin_rel))
+    np.testing.assert_allclose(obs_blind[:, :21], 0.0, atol=1e-7)
+    assert float(obs_blind[0, 23]) == 1.0
+
+    # 3. memoryless_brain=1 makes step actions invariant to nonzero hidden state (unlike memoryless_brain=0)
+    p_memless = params._replace(memoryless_brain=1)
+    s_zero_h = s_custom._replace(hidden=jnp.zeros_like(s_custom.hidden))
+    s_full_a, _ = step_world(s_custom, params, shape)
+    s_full_b, _ = step_world(s_zero_h, params, shape)
+    assert not np.allclose(np.asarray(s_full_a.last_actions[0]), np.asarray(s_full_b.last_actions[0]))
+
+    s_a, _ = step_world(s_custom, p_memless, shape)
+    s_b, _ = step_world(s_zero_h, p_memless, shape)
+    np.testing.assert_allclose(np.asarray(s_a.last_actions), np.asarray(s_b.last_actions), atol=1e-7)

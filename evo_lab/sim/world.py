@@ -298,6 +298,11 @@ def build_observations(
     prop_obs = jnp.stack([e_frac, speed, bias], axis=-1)  # [N, 3]
 
     obs = jnp.concatenate([env_obs, vision_obs, prop_obs], axis=-1)
+    obs = jnp.where(
+        params.sensor_blind == 1,
+        jnp.concatenate([jnp.zeros((n_max, 21), dtype=jnp.float32), prop_obs], axis=-1),
+        obs,
+    )
     return jnp.where(state.alive[:, None], obs, 0.0)
 
 
@@ -332,6 +337,7 @@ def step_world(
 
     # 2. Sensing & vectorized CTRNN forward pass
     obs = build_observations(state, params, shape, dx, dy, dist, cos_rel, sin_rel)
+    hidden_in = jnp.where(params.memoryless_brain == 1, 0.0, state.hidden)
     forward_vmap = jax.vmap(
         partial(
             forward_brain,
@@ -340,7 +346,7 @@ def step_world(
             act_dim=shape.act_dim,
         )
     )
-    actions, hidden_next = forward_vmap(obs, state.hidden, state.brain_weights)
+    actions, hidden_next = forward_vmap(obs, hidden_in, state.brain_weights)
     actions = jnp.where(state.alive[:, None], actions, 0.0)
     hidden_next = jnp.where(state.alive[:, None], hidden_next, 0.0)
 
@@ -413,8 +419,10 @@ def step_world(
     # 5. Predation / Bite with exact no-overdraft conservation
     valid_other = state.alive[:, None] & state.alive[None, :] & (~jnp.eye(n_max, dtype=jnp.bool_))
     bite_reach = size[:, None] + size[None, :] + params.bite_range_margin
+    cannib_block = (params.disable_cannibalism == 1) & (alpha[:, None] > 0.5) & (alpha[None, :] > 0.5)
     in_bite = (
         valid_other
+        & (~cannib_block)
         & (dist <= bite_reach)
         & (cos_rel >= params.bite_cone_cos)
         & (bite[:, None] > 0.05)

@@ -372,6 +372,8 @@ def _isolated_forage_rollout(
         pts_all = jnp.stack([pts_c, pts_l, pts_r], axis=1)
 
         r_vals = jax.vmap(lambda rg, pts: _sample_grid_bilinear(rg, pts, w, g))(r_grids, pts_all) / r_norm
+        if int(getattr(params, "sensor_blind", 0)) == 1:
+            r_vals = jnp.zeros_like(r_vals)
         e_frac = jnp.clip(energy / max_e, 0.0, 1.5)
         speed = jnp.linalg.norm(vel, axis=-1) / jnp.maximum(1e-4, params.max_speed)
         bias = jnp.ones((m,), dtype=jnp.float32)
@@ -380,9 +382,10 @@ def _isolated_forage_rollout(
             axis=-1,
         )
 
+        h_in = jnp.zeros_like(hidden) if int(getattr(params, "memoryless_brain", 0)) == 1 else hidden
         actions, hidden_next = jax.vmap(
             lambda o, h, wt: forward_brain(o, h, wt, shape.obs_dim, shape.hidden_dim, shape.act_dim)
-        )(obs, hidden, weights)
+        )(obs, h_in, weights)
 
         thrust = actions[:, 0]
         turn = actions[:, 1]
@@ -577,18 +580,28 @@ def _probe_batch_actions(
 
     m = int(weights.shape[0])
     h = jnp.zeros((m, shape.hidden_dim), dtype=jnp.float32)
-    w_obs = jnp.asarray(warmup_obs, dtype=jnp.float32)
-    p_obs = jnp.asarray(obs_vec, dtype=jnp.float32)
+    w_np = warmup_obs.copy()
+    p_np = obs_vec.copy()
+    if int(getattr(params, "sensor_blind", 0)) == 1:
+        w_np[:, :21] = 0.0
+        p_np[:, :21] = 0.0
+    memless = int(getattr(params, "memoryless_brain", 0)) == 1
+    w_obs = jnp.asarray(w_np, dtype=jnp.float32)
+    p_obs = jnp.asarray(p_np, dtype=jnp.float32)
 
     step_vmap = jax.jit(
         jax.vmap(lambda o, hid, wt: forward_brain(o, hid, wt, shape.obs_dim, shape.hidden_dim, shape.act_dim))
     )
 
     for _ in range(warmup_ticks):
+        if memless:
+            h = jnp.zeros_like(h)
         _, h = step_vmap(w_obs, h, weights)
 
     act_sum = np.zeros((m, shape.act_dim), dtype=np.float64)
     for _ in range(probe_ticks):
+        if memless:
+            h = jnp.zeros_like(h)
         a, h = step_vmap(p_obs, h, weights)
         act_sum += np.asarray(a, dtype=np.float64)
     return act_sum / float(probe_ticks)

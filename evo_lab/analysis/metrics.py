@@ -99,6 +99,22 @@ def _circular_hue_stats(hue_arr: np.ndarray, alpha_arr: np.ndarray) -> tuple[flo
     return diversity, corr
 
 
+def _circular_mean_01(arr: np.ndarray) -> float:
+    """Circular mean mapped to [0, 1), or -1.0 if empty."""
+    if arr.size == 0:
+        return -1.0
+    mv = np.mean(np.exp(1j * 2.0 * np.pi * arr))
+    return float((np.angle(mv) / (2.0 * np.pi)) % 1.0)
+
+
+def _circular_dist_01(a: float, b: float) -> float:
+    """Shortest circular distance in [0, 0.5], or -1.0 if either mean missing."""
+    if a < 0.0 or b < 0.0:
+        return -1.0
+    d = abs(a - b)
+    return float(min(d, 1.0 - d))
+
+
 def compute_metrics(
     state: WorldState,
     chunk_stats: StepStats,
@@ -145,6 +161,14 @@ def compute_metrics(
         # Circular hue diversity and hue-trophic correlation (plus within-run neutral control)
         hue_diversity, hue_alpha_corr = _circular_hue_stats(hue_alive, alpha_alive)
         neutral_hue_diversity, neutral_hue_alpha_corr = _circular_hue_stats(neutral_alive, alpha_alive)
+        g_mask = alpha_alive < 0.25
+        p_mask = alpha_alive > 0.65
+        grazer_hue_mean = _circular_mean_01(hue_alive[g_mask])
+        predator_hue_mean = _circular_mean_01(hue_alive[p_mask])
+        hue_species_dist = _circular_dist_01(grazer_hue_mean, predator_hue_mean)
+        grazer_neu_mean = _circular_mean_01(neutral_alive[g_mask])
+        predator_neu_mean = _circular_mean_01(neutral_alive[p_mask])
+        neu_species_dist = _circular_dist_01(grazer_neu_mean, predator_neu_mean)
 
         # MODES-inspired phylogeny & trait divergence
         clades_alive = np.asarray(state.clade_id, dtype=np.int32)[alive]
@@ -181,6 +205,12 @@ def compute_metrics(
         hue_alpha_corr = 0.0
         neutral_hue_diversity = 0.0
         neutral_hue_alpha_corr = 0.0
+        grazer_hue_mean = -1.0
+        predator_hue_mean = -1.0
+        hue_species_dist = -1.0
+        grazer_neu_mean = -1.0
+        predator_neu_mean = -1.0
+        neu_species_dist = -1.0
         active_clades = 0
         clade_entropy = 0.0
         mean_age = 0.0
@@ -219,6 +249,12 @@ def compute_metrics(
         "hue_alpha_corr": hue_alpha_corr,
         "neutral_hue_diversity": neutral_hue_diversity,
         "neutral_hue_alpha_corr": neutral_hue_alpha_corr,
+        "grazer_hue_mean": grazer_hue_mean,
+        "predator_hue_mean": predator_hue_mean,
+        "hue_species_dist": hue_species_dist,
+        "grazer_neu_mean": grazer_neu_mean,
+        "predator_neu_mean": predator_neu_mean,
+        "neu_species_dist": neu_species_dist,
         "oasis_phase": float((tick / params.oasis_drift_period) % 1.0) if params.oasis_drift_period > 0.0 else 0.0,
         "graze_flow": graze_flow,
         "predation_flow": predation_flow,
