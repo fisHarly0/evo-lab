@@ -1035,7 +1035,7 @@ Cycle 18 在 `move=0.08`、严酷绿洲 `sharpness=8.0` 下验证了单维 `orth
 2. 运行 `evaluate_visual_counterfactuals` 与 3,000-tick 同场竞赛（`grazers_only` 64v64 & `mixed_all` 80v80，每对 × 3 种子 × 3 重复，`freeze_brain=1`，按训练通道显式屏蔽 `w_in` 未开放行）。
 
 ### 【原始数据】
-- 运行总耗时：`816.4s`（Part 1 `649.6s` + Part 2 `166.8s`；全部 12 演化与 90 场竞赛 `|rel_res| <= 7.25e-06`）。
+- 运行总耗时：`816.4s`（代码提交 `c06ac42`；Part 1 `649.6s` + Part 2 `166.8s`；全部 12 演化与 90 场竞赛 `|rel_res| <= 7.25e-06`）。
 - **50,000 ticks 存活、物种与探针**：
   - `sit_full`: `pop = [279, 151, 181]`, `n_prd = [0, 38, 30]`. 食草 `delta_thrust_rich_minus_desert = [+0.0839, +0.1250, -0.0585]`.
   - `sit_res_only`: `pop = [136, 161, 335]`, `n_prd = [43, 50, 0]`. 食草 `food_gradient_turn_bias = [+0.0182, +0.0934 (p=4.64e-38), -0.0066]`; **`delta_thrust_rich_minus_desert = [+0.2233 (p=2.83e-41), +0.2148 (p=4.51e-59), +0.0383 (p=3.36e-15)]`**（反而在富区推力更高、转向也更高 `+0.204, +0.077, +0.185`）。
@@ -1073,7 +1073,7 @@ Cycle 18 在 `move=0.08`、严酷绿洲 `sharpness=8.0` 下验证了单维 `orth
 2. **Part B（极端高移动耗能快漂移区, 5 种子 `[1401..1405]`, 50,000 ticks）**：`basal=0.004, move=0.25, drift=2000.0, desert_zero_clamp=0.0, oasis_desert_floor=0.0, oasis_sharpness=6.0, resource_carrying_cap=18.0, sensor_dist_add=14.0`，跑 `ext_res_only` (`mask=1`)、`ext_ortho_only` (`mask=3`)、`ext_blind` (`sensor_blind=1`) 共 15 轮，再跑 `grazers_only` 与 `mixed_all` 3,000-tick 对决（每对 × 5 种子 × 3 重复 = 15 场/模式）。
 
 ### 【原始数据】
-- 运行总耗时：`1423.0s`（全 21 轮演化与全部竞赛 `max |rel_res| = 2.13e-05 < 1e-4`）。
+- 运行总耗时：`1423.0s`（代码提交 `c06ac42`；全 21 轮演化与全部竞赛 `max |rel_res| = 2.13e-05 < 1e-4`）。
 - **Part A (`vis_only vs exp1a_blind`)**：
   - 6 轮全存活且均分化出捕食者（`n_prd = 50..77`）。`vis_only` 捕食者近距咬合偏移 `d4_minus_void = [-0.00895 (void=0.9953), +0.09070 (p=0.00175, void=0.2324), +0.00052 (void=0.9977)]`。
   - 3,000-tick `vis_only` 份额 `mean_a_share`：`grazers_only = 0.2155`，`mixed_all = 0.4116`，`predators_only = 0.3672`（仅 `s1401` 在 `mixed_all` 与 `predators_only` 6/6 全取 `1.0`；`s1402, s1403` 均败给 `exp1a_blind`）。
@@ -1112,7 +1112,7 @@ Cycle 20 Part B 在受控探针（固定内能 `e_frac=0.6`）下发现 `ext_res
 3. **2× 未见过快漂移 OOD 对抗（`oasis_drift_period=1000.0`, 3,000 ticks, `64 vs 64`, 5 种子 × 3 重复）**：`ood_ortho_vs_blind` 与 `ood_res_vs_blind`。
 
 ### 【原始数据】
-- 运行总耗时：`252.8s`（全部审计与对抗 `max |rel_res| = 1.91e-06 < 1e-4`）。
+- 运行总耗时：`252.8s`（代码提交 `c06ac42`；全部审计与对抗 `max |rel_res| = 1.91e-06 < 1e-4`）。
 - **Part 1（500-tick 活体空间审计均值，5 种子平均）**：
   - `ext_res_only`: `frac_in_rich=0.1800`, `speed_rich=1.7182`, `speed_desert=1.8419`, `turn_abs_rich=0.0971`, `turn_abs_desert=0.0621`, `mean_energy_intake=0.07061`, `pop_end=[645, 428, 497, 545, 681]`（均值 `559.2`）。
   - `ext_ortho_only`: `frac_in_rich=0.1803`, `speed_rich=1.6437`, `speed_desert=1.7772`, `turn_abs_rich=0.0892`, `turn_abs_desert=0.0550`, `mean_energy_intake=0.06986`, `pop_end=[605, 552, 418, 528, 692]`（均值 `559.0`）。
