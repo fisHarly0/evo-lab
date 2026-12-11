@@ -52,7 +52,7 @@ def _build_carrying_cap(
     cap = params.resource_carrying_cap * season * (
         params.oasis_desert_floor + params.habitat_heterogeneity * 1.4 * oasis_profile
     )
-    return jnp.maximum(0.05, cap).astype(jnp.float32)
+    return jnp.maximum(params.desert_zero_clamp, cap).astype(jnp.float32)
 
 
 def _kahan_add(
@@ -298,6 +298,12 @@ def build_observations(
     prop_obs = jnp.stack([e_frac, speed, bias], axis=-1)  # [N, 3]
 
     obs = jnp.concatenate([env_obs, vision_obs, prop_obs], axis=-1)
+    m_res = jnp.array([1.0] * 3 + [0.0] * 18 + [1.0] * 3, dtype=jnp.float32)
+    m_vis = jnp.array([0.0] * 9 + [1.0] * 12 + [1.0] * 3, dtype=jnp.float32)
+    m_orth = jnp.array([1.0] + [0.0] * 20 + [1.0] * 3, dtype=jnp.float32)
+    obs = jnp.where(params.obs_channel_mask == 1, obs * m_res[None, :], obs)
+    obs = jnp.where(params.obs_channel_mask == 2, obs * m_vis[None, :], obs)
+    obs = jnp.where(params.obs_channel_mask == 3, obs * m_orth[None, :], obs)
     obs = jnp.where(
         params.sensor_blind == 1,
         jnp.concatenate([jnp.zeros((n_max, 21), dtype=jnp.float32), prop_obs], axis=-1),

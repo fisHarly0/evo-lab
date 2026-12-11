@@ -395,8 +395,9 @@ def _isolated_forage_rollout(
         pts_all = jnp.stack([pts_c, pts_l, pts_r], axis=1)
 
         r_vals = jax.vmap(lambda rg, pts: _sample_grid_bilinear(rg, pts, w, g))(r_grids, pts_all) / r_norm
-        if int(getattr(params, "sensor_blind", 0)) == 1:
-            r_vals = jnp.zeros_like(r_vals)
+        r_vals = jnp.where(params.obs_channel_mask == 2, jnp.zeros_like(r_vals), r_vals)
+        r_vals = jnp.where(params.obs_channel_mask == 3, r_vals.at[:, 1:3].set(0.0), r_vals)
+        r_vals = jnp.where(params.sensor_blind == 1, jnp.zeros_like(r_vals), r_vals)
         e_frac = jnp.clip(energy / max_e, 0.0, 1.5)
         speed = jnp.linalg.norm(vel, axis=-1) / jnp.maximum(1e-4, params.max_speed)
         bias = jnp.ones((m,), dtype=jnp.float32)
@@ -605,6 +606,16 @@ def _probe_batch_actions(
     h = jnp.zeros((m, shape.hidden_dim), dtype=jnp.float32)
     w_np = warmup_obs.copy()
     p_np = obs_vec.copy()
+    mask_idx = int(getattr(params, "obs_channel_mask", 0))
+    if mask_idx == 1:
+        w_np[:, 3:21] = 0.0
+        p_np[:, 3:21] = 0.0
+    elif mask_idx == 2:
+        w_np[:, :9] = 0.0
+        p_np[:, :9] = 0.0
+    elif mask_idx == 3:
+        w_np[:, 1:21] = 0.0
+        p_np[:, 1:21] = 0.0
     if int(getattr(params, "sensor_blind", 0)) == 1:
         w_np[:, :21] = 0.0
         p_np[:, :21] = 0.0

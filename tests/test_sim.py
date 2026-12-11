@@ -381,3 +381,41 @@ def test_oasis_sharpness_and_sensor_span_conservation() -> None:
     m = compute_metrics(s1, stats, params, shape.world_size)
     assert abs(m["rel_energy_residual"]) < 1e-5
     assert float(np.max(s1.carrying_cap)) > 5.0 * float(np.min(s1.carrying_cap))
+
+
+def test_obs_channel_mask_and_zero_desert_clamp() -> None:
+    from evo_lab.sim.world import build_observations
+
+    shape = WorldShape(max_agents=64, grid_size=32, world_size=128.0)
+    p0 = make_preset("exp1a")._replace(
+        desert_zero_clamp=0.0,
+        oasis_desert_floor=0.0,
+        oasis_sharpness=6.0,
+    )
+    s0 = init_world(shape, p0, seed=79, init_pop=32)
+    assert float(np.min(s0.carrying_cap)) < 1e-3
+    assert float(np.max(s0.carrying_cap)) > 1.0
+    s1, stats = run_chunk(s0, p0, shape, 100)
+    m = compute_metrics(s1, stats, p0, shape.world_size)
+    assert abs(m["rel_energy_residual"]) < 1e-5
+
+    n = shape.max_agents
+    dx = jnp.zeros((n, n), dtype=jnp.float32)
+    dy = jnp.zeros((n, n), dtype=jnp.float32)
+    dist = jnp.full((n, n), 10.0, dtype=jnp.float32)
+    cos_rel = jnp.ones((n, n), dtype=jnp.float32)
+    sin_rel = jnp.zeros((n, n), dtype=jnp.float32)
+    alive = np.asarray(s1.alive)
+    for mask_id, zero_slice in [(1, slice(3, 21)), (2, slice(0, 9)), (3, slice(1, 21))]:
+        pm = p0._replace(obs_channel_mask=mask_id)
+        obs = np.asarray(build_observations(s1, pm, shape, dx, dy, dist, cos_rel, sin_rel))
+        assert float(np.max(np.abs(obs[alive, zero_slice]))) == 0.0
+    obs_vis = np.asarray(
+        build_observations(s1, p0._replace(obs_channel_mask=2), shape, dx, dy, dist, cos_rel, sin_rel)
+    )
+    assert float(np.max(np.abs(obs_vis[alive, 9:21]))) > 0.0
+    obs_ortho = np.asarray(
+        build_observations(s1, p0._replace(obs_channel_mask=3), shape, dx, dy, dist, cos_rel, sin_rel)
+    )
+    assert float(np.max(np.abs(obs_ortho[alive, 0]))) > 0.0
+
