@@ -215,3 +215,39 @@ def test_drifting_oasis_conservation() -> None:
 
     metrics = compute_metrics(s1, stats, params, shape.world_size)
     assert abs(metrics["rel_energy_residual"]) < 1e-5
+
+
+def test_lethal_predation_meat_conservation() -> None:
+    from evo_lab.sim.brain import brain_param_count
+
+    shape = WorldShape(max_agents=8, grid_size=16, world_size=128.0)
+    params = make_preset("closed_box")
+    s0 = init_world(shape, params, seed=41, init_pop=2)
+
+    # Agent 0: big predator at (50, 50) facing +x with bite bias = +5.0; Agent 1: low-energy prey at (52, 50)
+    n_params = brain_param_count(shape.obs_dim, shape.hidden_dim, shape.act_dim)
+    w = np.zeros((shape.max_agents, n_params), dtype=np.float32)
+    w[0, n_params - shape.act_dim + 2] = 5.0  # b_out[2] -> strong bite
+
+    pos = s0.pos.at[0].set(jnp.array([50.0, 50.0])).at[1].set(jnp.array([52.0, 50.0]))
+    heading = s0.heading.at[0].set(0.0).at[1].set(0.0)
+    body = s0.body_genes.at[0, 0].set(3.0).at[0, 1].set(0.95).at[1, 0].set(2.0).at[1, 1].set(0.05)
+    energy = s0.energy.at[0].set(10.0).at[1].set(0.5)
+    # Recompute exact initial_total_energy after custom setup
+    from evo_lab.sim.world import compute_total_energy
+
+    s_custom = s0._replace(
+        pos=pos,
+        heading=heading,
+        body_genes=body,
+        energy=energy,
+        brain_weights=jnp.asarray(w),
+    )
+    s_custom = s_custom._replace(initial_total_energy=compute_total_energy(s_custom, params))
+
+    s1, stats = step_world(s_custom, params, shape)
+    assert int(stats.deaths) == 1
+    assert int(stats.pop) == 1
+    assert float(stats.predation_flow) > 5.0  # drained internal + 0.75 * struct(2.0)=9.0 meat!
+    metrics = compute_metrics(s1, stats, params, shape.world_size)
+    assert abs(metrics["rel_energy_residual"]) < 1e-6

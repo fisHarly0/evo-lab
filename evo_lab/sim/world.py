@@ -47,8 +47,24 @@ def _build_carrying_cap(
         * jnp.sin(2.0 * jnp.pi * t / jnp.maximum(1.0, params.oasis_season_period)),
         1.0,
     )
-    factor = season * (1.0 + params.habitat_heterogeneity * jnp.clip(pattern, -0.8, 0.8))
-    return jnp.maximum(0.5, params.resource_carrying_cap * factor).astype(jnp.float32)
+    norm_p = 0.5 * (1.0 + jnp.clip(pattern, -1.0, 1.0))
+    oasis_profile = jnp.power(norm_p, 2.5)
+    cap = params.resource_carrying_cap * season * (
+        0.02 + params.habitat_heterogeneity * 1.4 * oasis_profile
+    )
+    return jnp.maximum(0.05, cap).astype(jnp.float32)
+
+
+def _kahan_add(
+    total: jnp.ndarray,
+    comp: jnp.ndarray,
+    delta: jnp.ndarray,
+) -> tuple[jnp.ndarray, jnp.ndarray]:
+    """Kahan compensated scalar summation in float32."""
+    y = delta - comp
+    t = total + y
+    new_comp = (t - total) - y
+    return t, new_comp
 
 
 def _sample_grid_bilinear(
@@ -145,7 +161,7 @@ def init_world(
     init_hue = jnp.full((n_max,), 0.35, dtype=jnp.float32)
     body_genes = jnp.stack([init_size, init_alpha, init_repro, init_hue], axis=-1)
 
-    init_energy_val = 0.55 * params.max_internal_energy_per_mass * (2.0 ** 2)
+    init_energy_val = 0.65 * params.max_internal_energy_per_mass * (2.0 ** 2)
     energy = jnp.where(alive, init_energy_val, 0.0).astype(jnp.float32)
 
     brain_weights = (
@@ -156,7 +172,7 @@ def init_world(
     last_bite_target_id = jnp.zeros((n_max,), dtype=jnp.int32)
 
     carrying_cap = _build_carrying_cap(shape, params)
-    r_init = 0.75 * carrying_cap
+    r_init = 0.85 * carrying_cap
     c_zeros = jnp.zeros((shape.grid_size, shape.grid_size), dtype=jnp.float32)
     grid = jnp.stack([r_init, c_zeros, c_zeros], axis=0)
 
@@ -184,7 +200,9 @@ def init_world(
         tick=jnp.int32(0),
         next_agent_id=jnp.int32(init_pop + 1),
         cum_solar_in=jnp.float32(0.0),
+        cum_solar_comp=jnp.float32(0.0),
         cum_heat_out=jnp.float32(0.0),
+        cum_heat_comp=jnp.float32(0.0),
         initial_total_energy=init_total.astype(jnp.float32),
         rng_key=rng_key,
     )
@@ -260,10 +278,10 @@ def build_observations(
         rel_sz = jnp.where(has_nbr, (size[nearest_idx] - size) / 4.0, 0.0)
         same_color = jnp.where(
             has_nbr, jnp.cos(2.0 * jnp.pi * (hue[nearest_idx] - hue)), 0.0
-        )
+        ) * params.hue_sense_scale
         other_hue_cos = jnp.where(
             has_nbr, jnp.cos(2.0 * jnp.pi * hue[nearest_idx]), 0.0
-        )
+        ) * params.hue_sense_scale
         sector_feats.append(inv_d)
         sector_feats.append(rel_sz)
         sector_feats.append(same_color)
@@ -405,7 +423,7 @@ def step_world(
 
     raw_bite_dmg = jnp.where(
         has_target,
-        bite * params.bite_power * jnp.power(size, 1.5) * params.dt,
+        bite * params.bite_power * jnp.power(size, 1.8) * params.dt,
         0.0,
     )
     incoming_dmg = jnp.zeros((n_max,), dtype=jnp.float32).at[target_idx].add(raw_bite_dmg)
@@ -422,11 +440,33 @@ def step_world(
         jnp.clip(alpha, 0.0, 1.0), params.trophic_tradeoff_gamma
     )
     pred_gain = extracted_by_attacker * pred_eff
-    energy = energy - victim_loss + pred_gain
+    energy_post_bite = energy - victim_loss + pred_gain
     predation_flow = jnp.sum(extracted_by_attacker)
     heat_step = heat_step + jnp.sum(extracted_by_attacker - pred_gain)
 
-    bite_hit = has_target & (extracted_by_attacker > 1e-6)
+    # Lethal meat-biomass predation on structural body mass (exact closure)
+    killed_by_bite = (
+        state.alive
+        & (incoming_dmg > 1e-6)
+        & ((energy_post_bite <= 1e-4) | (incoming_dmg >= avail_victim_e))
+    )
+    meat_pool = jnp.where(
+        killed_by_bite,
+        params.kill_meat_fraction * structural_energy(size, params),
+        0.0,
+    )
+    meat_share = jnp.where(
+        has_target & killed_by_bite[target_idx],
+        meat_pool[target_idx] * (extracted_by_attacker / (victim_loss[target_idx] + 1e-8)),
+        0.0,
+    )
+    meat_gain = meat_share * pred_eff
+    energy = energy_post_bite + meat_gain
+    predation_flow = predation_flow + jnp.sum(meat_share)
+    heat_step = heat_step + jnp.sum(meat_share - meat_gain)
+    eaten_struct = jnp.zeros((n_max,), dtype=jnp.float32).at[target_idx].add(meat_share)
+
+    bite_hit = has_target & ((extracted_by_attacker + meat_share) > 1e-6)
     bite_target_id = jnp.where(bite_hit, state.agent_id[target_idx], jnp.int32(0))
 
     # Strict internal energy cap with exact overflow heat dissipation
@@ -436,10 +476,10 @@ def step_world(
     heat_step = heat_step + jnp.sum(overflow)
 
     # 6. Death & Corpse Recycling (exact algebraic energy closure)
-    dying = state.alive & (energy <= 0.0)
+    dying = state.alive & (killed_by_bite | (energy <= 0.0))
     alive_after_death = state.alive & (~dying)
 
-    dead_pool = energy + structural_energy(size, params)
+    dead_pool = energy + (structural_energy(size, params) - eaten_struct)
     recycled = jnp.where(
         dying,
         params.corpse_recycle_ratio * jnp.maximum(0.0, dead_pool),
@@ -456,18 +496,20 @@ def step_world(
     bite_target_after_death = jnp.where(alive_after_death, bite_target_id, jnp.int32(0))
 
     # 7. Asexual Reproduction + Gaussian Mutation (bijective rank pairing, zero collisions)
-    k_mut_body, k_mut_mask, k_mut_brain, k_jitter, k_next = jax.random.split(state.rng_key, 5)
+    k_mut_body, k_jump, k_mut_mask, k_mut_brain, k_jitter, k_next = jax.random.split(
+        state.rng_key, 6
+    )
     n_params = brain_weights_dim = state.brain_weights.shape[1]
 
     body_noise = jax.random.normal(k_mut_body, (n_max, 4), dtype=jnp.float32)
+    is_jump = jax.random.bernoulli(k_jump, p=params.alpha_jump_prob, shape=(n_max,))
+    alpha_std = jnp.where(is_jump, params.alpha_jump_std, params.mutation_std_body)
     child_size = jnp.clip(
         size + body_noise[:, 0] * params.mutation_std_body,
         params.size_min,
         params.size_max,
     )
-    child_alpha = jnp.clip(
-        alpha + body_noise[:, 1] * params.mutation_std_body, 0.0, 1.0
-    )
+    child_alpha = jnp.clip(alpha + body_noise[:, 1] * alpha_std, 0.0, 1.0)
     child_repro = jnp.clip(
         repro_share + body_noise[:, 2] * params.mutation_std_body, 0.30, 0.65
     )
@@ -589,8 +631,12 @@ def step_world(
 
     grid_next = jnp.stack([r_next, c1_next, c2_next], axis=0)
 
-    cum_solar_next = state.cum_solar_in + solar_step
-    cum_heat_next = state.cum_heat_out + heat_step
+    cum_solar_next, cum_solar_comp_next = _kahan_add(
+        state.cum_solar_in, state.cum_solar_comp, solar_step
+    )
+    cum_heat_next, cum_heat_comp_next = _kahan_add(
+        state.cum_heat_out, state.cum_heat_comp, heat_step
+    )
 
     next_state = WorldState(
         alive=alive_final,
@@ -612,7 +658,9 @@ def step_world(
         tick=state.tick + jnp.int32(1),
         next_agent_id=state.next_agent_id + n_actual,
         cum_solar_in=cum_solar_next,
+        cum_solar_comp=cum_solar_comp_next,
         cum_heat_out=cum_heat_next,
+        cum_heat_comp=cum_heat_comp_next,
         initial_total_energy=state.initial_total_energy,
         rng_key=k_next,
     )

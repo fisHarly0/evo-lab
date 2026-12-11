@@ -169,7 +169,9 @@ class RunRecorder:
             "tick": np.asarray(state.tick),
             "next_agent_id": np.asarray(state.next_agent_id),
             "cum_solar_in": np.asarray(state.cum_solar_in),
+            "cum_solar_comp": np.asarray(state.cum_solar_comp),
             "cum_heat_out": np.asarray(state.cum_heat_out),
+            "cum_heat_comp": np.asarray(state.cum_heat_comp),
             "initial_total_energy": np.asarray(state.initial_total_energy),
         }
         np.savez_compressed(self.out_dir / filename, **payload)

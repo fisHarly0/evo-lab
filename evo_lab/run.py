@@ -19,7 +19,7 @@ def parse_args() -> argparse.Namespace:
         "--experiment",
         type=str,
         default="smoke",
-        choices=["smoke", "exp1a", "exp1a_linear", "exp1b_treat", "exp1b_null"],
+        choices=["smoke", "exp1a", "exp1a_linear", "exp1b_treat", "exp1b_null", "exp1c_hue_blind"],
     )
     parser.add_argument("--ticks", type=int, default=1000)
     parser.add_argument("--seed", type=int, default=42)

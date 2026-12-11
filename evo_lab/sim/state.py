@@ -33,7 +33,9 @@ class WorldState(NamedTuple):
     tick: jnp.ndarray                  # int32 ()
     next_agent_id: jnp.ndarray         # int32 ()
     cum_solar_in: jnp.ndarray          # float32 ()
+    cum_solar_comp: jnp.ndarray        # float32 () Kahan compensation
     cum_heat_out: jnp.ndarray          # float32 ()
+    cum_heat_comp: jnp.ndarray         # float32 () Kahan compensation
     initial_total_energy: jnp.ndarray  # float32 ()
     rng_key: jnp.ndarray               # PRNG key
 
