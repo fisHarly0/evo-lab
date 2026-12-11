@@ -980,3 +980,217 @@ Cycle 16 在预注册新种子 `1101..1105` 的 `ramped_full_bc45` 上发现 `d4
   1. `s1104`（以及程度较轻的 `s1105`）的负向 `d4_minus_void` 确实来自**同色抑咬 / 异色促咬**（面对 `opposite_hue` 咬合反而升至 `0.987~0.990`，面对 `own_hue` 暴跌 `-0.278`）。但因为该群落中食草者与捕食者色相已高度重合（`0.9840` vs `0.9811`），这一视觉规则非但没保护捕食者，反而连带抑制了对真猎物的攻击。
   2. 在 15 场 `bc=0.45` 对决中，唯一真正进化出**近距正门控咬合**的 `s1103`（`d4_minus_void=+0.0611`, `d4_minus_d20=+0.0475`）以 `full_share_clade = 1.0 (3/3)` 与 `full_share = [0.4571, 0.9630, 0.6786]` 击败 `ramped_blind_bc45`；而其余 4 粒种子（包括同色抑咬的 `1104, 1105` 与虽有 `grz>prd` 区分但整体低于 `void` 的 `1102`）在 **12/12 场对决中全部败北**。
 - **转向下一阶段（Kernel Upgrade #4 与通道剥离 / Sit-and-Brake 验证）**：视觉与化学通道在随机演化初期往往充当高维噪声/有害偏置拖累优化速度（导致从 0 代起跑时 `blind` 在 Cycles 10–13B 连战连胜）。接下来先升级内核加入 `obs_channel_mask` 与 `desert_zero_clamp`，系统检验“剥离干扰通道后（`res_only` / `ortho_only`）+ 站定节能热力学机制（Sit-and-Brake）”能否让闭环感知个体从 0 代稳定击败 `blind`。
+
+
+---
+
+## Cycle 18：严酷绿洲下传感器通道剥离对照（`obs_channel_mask` 与终结 `blind` 连胜，Colab T4）
+
+### 【原始现象与困惑】
+在 Cycles 10–13B 中，完全剥离外部感知的 `open_loop_blind` 在四轮从 0 代起跑的实验中几乎全胜 `full_ctrnn`（15/15、24/27、18/18、27/27）；尤其在 Cycle 12 严酷荒漠下，`full_ctrnn_lowmut` 在 tick 2000 就 3/3 灭绝，而 `blind` 稳定存活且横扫 18/18。这究竟说明“外部感知在随机演化下根本没用”，还是因为 18 个冗余通道（12 维视觉 + 6 维化学素）在早代充当高维噪声，拖垮了资源梯度/正交趋性（orthokinesis）向 0 代起的优化？
+
+### 【假说与竞争解释】
+- **正面假说（高维感官维数诅咒 / 通道干扰假说）**：在只保留资源通道（`res_only`, `obs_channel_mask=1`, 仅 3 个资源通道）或只保留单个脚下资源浓度通道（`ortho_only`, `obs_channel_mask=3`, 仅 1 维外感）时，闭环脑能摆脱化学/视觉噪声干扰与误咬漂移，在严酷荒漠（Cycle 12 条件）下稳定存活，并在同场对抗中反杀 `full_ctrnn` 甚至打破 `blind` 的全胜垄断。
+- **竞争解释（开环物理极值假说）**：即使剥离至仅 1 维资源传感器，CTRNN 在严酷荒漠中依然不如最优开环常量推力 + 随机转向（`blind`）高产高效，竞赛中依然被 `blind` 淘汰。
+
+### 【最小证伪实验】
+基于 Kernel Upgrade #4（commit `c06ac42`，`obs_channel_mask` 先经本地 `18/18` pytest 通过再推至 Colab T4 拉取运行），完全复现 Cycle 12 严酷绿洲参数（`oasis_sharpness=8.0, oasis_desert_floor=0.002, resource_carrying_cap=22.0, move_cost_coeff=0.08, sensor_dist_add=14.0, vision_radius=64.0`）：
+1. 4 组实验 × 3 种子 `[1201, 1202, 1203]`，各跑 50,000 ticks：`res_only`（`obs_channel_mask=1`）、`ortho_only`（`obs_channel_mask=3`）、`full_ctrnn`（`0`）、`blind`（`sensor_blind=1`）。
+2. 对存活终态运行 `evaluate_visual_counterfactuals` 与 `3,000-tick` 同场竞争（`freeze_brain=1`，每对在 `grazers_only` 64v64 与 `mixed_all` 80v80 上各跑 3 重复；混养时按各自训练掩码显式把未开放输入行权重清零）：`res_only vs blind`、`ortho_only vs blind`、`res_only vs full_ctrnn`、`res_only vs ortho_only`。
+
+### 【原始数据】
+- 运行总耗时：`699.2s`（Colab T4；Part 1 最大 `|rel_res| = 7.46e-06`，Part 2 全部对抗 `|rel_res| <= 1.23e-06`）。
+- **50,000 ticks 存活与探针（全为纯食草群落，`n_prd=0`）**：
+  - `res_only` (3/3 存活): `pop = [67, 107, 103]`; `g_food_tb = [-0.0051, -0.0583 (p=2.21e-20), -0.1386 (p=1.96e-60)]`; `g_ortho_dthr = [+0.0104, +0.0898 (p=1.75e-43), -0.0694 (p=5.83e-26)]`; `void_bite = [0.1918, 0.0095, 0.0051]`.
+  - `ortho_only` (3/3 存活): `pop = [92, 112, 68]`; `g_food_tb = [0.0, 0.0, 0.0]`; `g_ortho_dthr = [-0.0566 (p=4.66e-37), -0.0574 (p=7.02e-36), +0.0311 (p=1.48e-6)]`; `void_bite = [0.2439, 0.0424, 0.1687]`.
+  - `full_ctrnn` (2/3 存活, `s1203` 在 2000 ticks 灭绝): `pop = [104, 109, 0]`; `g_food_tb = [-0.0156, -0.0075]`; `g_ortho_dthr = [-0.0121, -0.0148]`; `void_bite = [0.2256, 0.5454]`, `d4_minus_void = [-0.0719, -0.2661]`.
+  - `blind` (3/3 存活): `pop = [112, 99, 102]`; `void_bite = [0.0002, 0.0090, 0.0]`.
+- **3,000-tick 同场生态对抗（`mean_a_share`）**：
+  - `res_only vs full_ctrnn`（`s1201, s1202` 共 6 场/`mode`，`s1203` 因 `full` 灭绝跳过）：`grazers_only = 0.9794`（6/6 胜：`1.0, 1.0, 1.0 | 1.0, 0.972, 0.904`），`mixed_all = 0.9933`（6/6 胜：`1.0, 1.0, 1.0 | 0.977, 0.982, 1.0`）。
+  - `ortho_only vs blind`（3 种子 × 3 重复 = 9 场/`mode`）：`grazers_only = 0.6456`（7/9 胜：`0.808, 0.874, 0.240 | 0.552, 0.436, 0.728 | 0.705, 0.532, 0.936`），`mixed_all = 0.6561`（8/9 胜：`0.779, 0.522, 0.838 | 0.550, 0.611, 0.735 | 0.947, 0.647, 0.276`）。
+  - `res_only vs blind`（9 场/`mode`）：`grazers_only = 0.5614`（6/9 胜：`0.408, 0.631, 0.342 | 0.548, 0.647, 0.416 | 0.791, 0.620, 0.648`），`mixed_all = 0.5747`（5/9 胜，其中 `s1202` 3/3 胜：`0.522, 0.806, 0.877`）。
+  - `res_only vs ortho_only`：`grazers_only = 0.4454`（`ortho_only` 略占优），`mixed_all = 0.5654`。
+
+### 【判决与转向】
+- **假说被强力证实，`blind` 垄断被正式打破**：
+  1. **高维干扰证伪了“感知无用论”**：把化学素与视觉通道全部剥离、仅保留 3 维资源传感器（`res_only`）后，不仅不再像 `full_ctrnn` 那样早代崩溃或高举误咬（`full_ctrnn` `void_bite` 竟漂移至 `0.226~0.545`），而且在 `s1201, s1202` 活下来的 `full_ctrnn` 对决中以 **`0.979~0.993`（12/12 全胜）碾压了 `full_ctrnn`**。
+  2. **仅凭单点资源浓度通道（`ortho_only`, `1` 维外感）就打破了 `blind` 的历史不败金身**：`ortho_only` 在 `grazers_only` 以 `7/9`（`0.6456`）、在 `mixed_all` 以 `8/9`（`0.6561`）正面击败 `blind`；`res_only` 同样以 `0.5614 / 0.5747` 小幅领先 `blind`。其中 `ortho_only` 2/3 种子自发进化出“在富区降速、在贫瘠区加速”的负向正交趋性（`delta_thrust = -0.0566, -0.0574, p < 10^-35`）。
+- **转向 Cycle 19（热力学 Sit-and-Brake 放大区）**：`Cycle 18` 仍保持 `basal=0.015? / move=0.08`，`blind` 靠常速漫游在荒漠仍有韧性。接下来进入 `Cycle 19`：大幅压低基础代谢（`basal_cost_coeff=0.008`）、提高移动能耗（`move_cost_coeff=0.14`）并采用 `desert_zero_clamp=0.0, oasis_desert_floor=0.0, oasis_sharpness=6.0, resource_carrying_cap=18.0, oasis_drift_period=4000.0, sensor_dist_add=14.0`，检验“在绿洲内刹车停驻、漂移失绿洲后立刻高速逃离（Sit-and-Brake）”能否把闭环感知对 `blind` 的优势进一步扩大到压倒性水平。
+
+
+---
+
+## Cycle 19：热力学 Sit-and-Brake 机制测试（`basal=0.008, move=0.14, drift=4000`, Colab T4）
+
+### 【原始现象与困惑】
+Cycle 18 在 `move=0.08`、严酷绿洲 `sharpness=8.0` 下验证了单维 `ortho_only` 与 3 维 `res_only` 能打破 `blind` 的不败金身（`0.646~0.656` 与 `0.561~0.575`），并全面碾压 `full_ctrnn`（`0.979~0.993`）。如果进一步压低静息基础代谢（`basal=0.008`）、大幅抬高移动代价（`move=0.14`）并引入缓慢漂移与真正的零荒漠下限（`desert_zero_clamp=0.0, oasis_desert_floor=0.0, oasis_drift_period=4000.0`），闭环个体是否能演化出“进入绿洲即刹车停驻、绿洲漂走即高速逃离（Sit-and-Brake）”从而压倒 `blind`？
+
+### 【假说与竞争解释】
+- **正面假说（热力学刹车放大假说）**：高移动成本 + 零荒漠下限 + 低基础代谢使“静止待在绿洲内”极省能而“盲目巡航”极耗能，闭环 `sit_res_only` 与 `sit_ortho_only` 应演化出强烈负向 `delta_thrust_rich_minus_desert` 并在竞赛中大比分战胜 `sit_blind`。
+- **竞争解释（温和低基础代谢陷阱假说）**：把 `basal` 压低至 `0.008` 且绿洲 `sharpness=6.0, drift=4000` 过于温和，反而让 `sit_blind` 只需把全局常量推力压低（`thrust=0.25~0.44`）就能低能耗“躺平熬过慢漂移”，从而削弱闭环正交趋性的相对优势。
+
+### 【最小证伪实验】
+在 `base_p`（`basal_cost_coeff=0.008, move_cost_coeff=0.14, desert_zero_clamp=0.0, oasis_desert_floor=0.0, oasis_sharpness=6.0, resource_carrying_cap=18.0, oasis_drift_period=4000.0, sensor_dist_add=14.0`）下，4 组条件 × 3 种子 `[1301, 1302, 1303]`，各 50,000 ticks：
+1. `sit_full` (`obs_channel_mask=0`)、`sit_res_only` (`1`)、`sit_ortho_only` (`3`)、`sit_blind` (`sensor_blind=1`)。
+2. 运行 `evaluate_visual_counterfactuals` 与 3,000-tick 同场竞赛（`grazers_only` 64v64 & `mixed_all` 80v80，每对 × 3 种子 × 3 重复，`freeze_brain=1`，按训练通道显式屏蔽 `w_in` 未开放行）。
+
+### 【原始数据】
+- 运行总耗时：`816.4s`（Part 1 `649.6s` + Part 2 `166.8s`；全部 12 演化与 90 场竞赛 `|rel_res| <= 7.25e-06`）。
+- **50,000 ticks 存活、物种与探针**：
+  - `sit_full`: `pop = [279, 151, 181]`, `n_prd = [0, 38, 30]`. 食草 `delta_thrust_rich_minus_desert = [+0.0839, +0.1250, -0.0585]`.
+  - `sit_res_only`: `pop = [136, 161, 335]`, `n_prd = [43, 50, 0]`. 食草 `food_gradient_turn_bias = [+0.0182, +0.0934 (p=4.64e-38), -0.0066]`; **`delta_thrust_rich_minus_desert = [+0.2233 (p=2.83e-41), +0.2148 (p=4.51e-59), +0.0383 (p=3.36e-15)]`**（反而在富区推力更高、转向也更高 `+0.204, +0.077, +0.185`）。
+  - `sit_ortho_only`: `pop = [124, 138, 395]`, `n_prd = [51, 21, 0]`. 食草 `delta_thrust_rich_minus_desert = [+0.0060, +0.0152, +0.0060]`.
+  - `sit_blind`: `pop = [244, 180, 372]`, `n_prd = [0, 0, 0]`; `void_baseline.thrust` 自发降至 `[0.3387, 0.4377, 0.2473]`。
+- **3,000-tick 同场竞赛（`mean_a_share`）**：
+  - `sit_res_only vs sit_blind`: `grazers_only = 0.4589`（`s1302` 3/3 胜 `0.821, 0.633, 0.515`，但 `s1301` `0.325, 0.341, 0.290` 与 `s1303` `0.404, 0.426, 0.375` 败北）；`mixed_all = 0.6085`（6/9 胜，`s1301` `[0.872, 0.357, 0.759]`、`s1302` `[0.725, 0.592, 0.806]`）。
+  - `sit_ortho_only vs sit_blind`: `grazers_only = 0.4289`；`mixed_all = 0.4993`。
+  - `sit_full vs sit_blind`: `grazers_only = 0.0214`（9/9 惨败，`s1303` `0.0, 0.0, 0.0`）；`mixed_all = 0.4244`（仅靠 `s1302` 捕食者反杀 `0.450, 1.0, 0.868`）。
+  - `sit_res_only vs sit_full`: `grazers_only = 0.9783`（9/9 碾压，`0.892~1.0`）；`mixed_all = 0.6091`。
+  - `sit_res_only vs sit_ortho_only`: `grazers_only = 0.5233`；`mixed_all = 0.4716`。
+
+### 【判决与转向】
+- **反证与新机理发现（低基础代谢 + 慢漂移反而庇护了 `blind` 与“富区加速型”假刹车）**：
+  1. `sit_full` 在纯食草竞争中继续被 `sit_res_only`（`0.9783`）与 `sit_blind`（仅 `0.0214`）彻底碾压，再次验证高维非资源通道对觅食优化的毒害。
+  2. **意外负结果**：竞争解释成立。因为 `basal=0.008` 太低而 `drift_period=4000` 太慢，`sit_blind` 全局降速至 `0.247~0.438` 后种群反而比 Cycle 18 暴涨 2~3 倍（`180~372`），在纯食草赛场上反而守住 `0.54~0.57` 对 `res_only/ortho_only` 的微弱优势。同时 `sit_res_only` 非但没有进化出“富区刹车”，反而在富区推力与转向双高（`delta_thrust = +0.215~+0.223`），本质上是靠高转向角停在绿洲内打转（area-restricted search, ARS），且唯独进化出显著正向食物趋性（`g_food_tb = +0.0934`）的 `s1302` 在 `grazers_only` 与 `mixed_all` 全部 `6/6` 击败 `sit_blind`。
+- **转向 Cycle 20**：按既定分流方案同时推进两件事：(A) 检验纯视觉通道 `vis_only` (`obs_channel_mask=2`) 在标准 `exp1a` 下对捕食/避敌是否优于 `blind`；(B) 对 `sit` 体制做极端推力与快漂移加压（`basal=0.004, move=0.25, oasis_drift_period=2000.0`），以 `N=5` (`[1401..1405]`) 验证快漂移高移动能耗能否迫使 `blind` 无法“慢速躺平”，从而让闭环感知实现大样本稳定胜出。
+
+
+---
+
+## Cycle 20：`vis_only` 捕食能力检验与极端高移动代价快漂移区 `N=5` 验证（Colab T4）
+
+### 【原始现象与困惑】
+1. Cycle 18–19 已证明屏蔽化学与视觉、仅留 `res_only` / `ortho_only` 能打破 `blind` 垄断，但纯视觉通道 `vis_only`（`obs_channel_mask=2`）在标准 `exp1a` 中能否帮助捕食者击败 `blind` 仍未单列检验；
+2. Cycle 19 在 `basal=0.008, move=0.14, drift=4000` 下太温和，导致 `sit_blind` 靠降速躺平仍守住 `grazers_only` 微弱优势（`0.54~0.57`）。如果进一步把 `basal` 压至 `0.004`、`move_cost_coeff` 升至 `0.25` 并把漂移加速至 `drift=2000.0`，闭环 `res_only` 与 `ortho_only` 在 `N=5` 独立种子上能否实现稳定多数胜出？
+
+### 【假说与竞争解释】
+- **正面假说 A（`vis_only` 捕食收益）**：保留视觉而剥离资源/化学干扰后，`vis_only` 捕食者在 `predators_only` 对决中应普遍击败 `exp1a_blind`。
+- **正面假说 B（快漂移高移动耗能区迫使闭环胜出）**：当绿洲以 `drift=2000` 快速漂移且移动代价高达 `0.25` 时，开环盲游无法兼顾绿洲追踪与荒漠省能，`ext_res_only` 与 `ext_ortho_only` 应在 `N=5` 种子的 `grazers_only` 对决中显著战胜 `ext_blind`。
+- **竞争解释**：`vis_only` 失去了资源锚定，捕食者仍难敌 `blind` 高频咬合；同时即使在极端 `drift=2000` 下，`mixed_all` 可能被各种子自发分化出的捕食者有无/比例所混杂（需严格区分 `grazers_only` 纯觅食适应度与 `mixed_all` 营养级混淆效应）。
+
+### 【最小证伪实验】
+1. **Part A（标准 `exp1a`, `vision_radius=48.0`, 3 种子 `[1401..1403]`, 50,000 ticks）**：`vis_only` (`obs_channel_mask=2`) vs `exp1a_blind` (`sensor_blind=1`)，随后跑 `grazers_only` (`64v64`)、`mixed_all` (`80v80`) 与 `predators_only`（等量捕食者 + 共享食草者）3,000-tick 对决（各 3 重复，`freeze_brain=1`）。
+2. **Part B（极端高移动耗能快漂移区, 5 种子 `[1401..1405]`, 50,000 ticks）**：`basal=0.004, move=0.25, drift=2000.0, desert_zero_clamp=0.0, oasis_desert_floor=0.0, oasis_sharpness=6.0, resource_carrying_cap=18.0, sensor_dist_add=14.0`，跑 `ext_res_only` (`mask=1`)、`ext_ortho_only` (`mask=3`)、`ext_blind` (`sensor_blind=1`) 共 15 轮，再跑 `grazers_only` 与 `mixed_all` 3,000-tick 对决（每对 × 5 种子 × 3 重复 = 15 场/模式）。
+
+### 【原始数据】
+- 运行总耗时：`1423.0s`（全 21 轮演化与全部竞赛 `max |rel_res| = 2.13e-05 < 1e-4`）。
+- **Part A (`vis_only vs exp1a_blind`)**：
+  - 6 轮全存活且均分化出捕食者（`n_prd = 50..77`）。`vis_only` 捕食者近距咬合偏移 `d4_minus_void = [-0.00895 (void=0.9953), +0.09070 (p=0.00175, void=0.2324), +0.00052 (void=0.9977)]`。
+  - 3,000-tick `vis_only` 份额 `mean_a_share`：`grazers_only = 0.2155`，`mixed_all = 0.4116`，`predators_only = 0.3672`（仅 `s1401` 在 `mixed_all` 与 `predators_only` 6/6 全取 `1.0`；`s1402, s1403` 均败给 `exp1a_blind`）。
+- **Part B（极端区 `N=5` `[1401..1405]`）**：
+  - 15 轮全存活（`ext_res_only` 3/5 种子分化捕食者 `n_prd=[0, 35, 48, 47, 0]`；`ext_ortho_only` `n_prd=[1, 32, 31, 45, 0]`；`ext_blind` 5/5 种子全部出现捕食者 `n_prd=[48, 39, 37, 32, 48]`）。
+  - **食草者区域限制性搜索（ARS / Klinokinesis）探针**：`ext_res_only` 5/5 种子 `delta_turn_abs_rich_minus_desert` 全部为正（`[+0.1591, +0.3007, +0.0419, +0.3529, +0.1372]`）；`ext_ortho_only` 同样 5/5 全部为正（`[+0.1439, +0.0055, +0.0510, +0.1760, +0.0479]`），而仅有 `ext_ortho_only_s1402` (`-0.0586`) 与 `ext_res_only_s1402` (`-0.0533`) 出现显著降速。
+  - **`grazers_only` (`64v64`, 每对 15 场) 胜出统计**：
+    - **`ext_ortho_only vs ext_blind`：`mean_a_share = 0.6584`，13/15 场胜出（4/5 种子全面获胜）**：`s1401 [0.875, 0.671, 0.729]`、`s1402 [0.407, 0.503, 0.253]`、`s1403 [0.632, 0.667, 0.584]`、`s1404 [0.772, 0.528, 0.683]`、`s1405 [0.785, 0.851, 0.938]`。
+    - **`ext_res_only vs ext_blind`：`mean_a_share = 0.6008`，12/15 场胜出（4/5 种子全面获胜）**：`s1401 [0.886, 0.666, 0.504]`、`s1402 [0.208, 0.189, 0.193]`、`s1403 [0.723, 0.718, 0.589]`、`s1404 [0.637, 0.609, 0.545]`、`s1405 [0.757, 0.912, 0.878]`。
+    - `ext_res_only vs ext_ortho_only`：`grazers_only = 0.4532`。
+  - **`mixed_all` (`80v80`) 被捕食者有无混杂**：`ext_res_only vs ext_blind = 0.3741`，`ext_ortho_only vs ext_blind = 0.3945`（如 `s1401, s1405` 中 `ext_res_only` 捕食者 `0` 对阵 `ext_blind` 捕食者 `48`，纯食草群体被对方抽样捕食者单方面收割）。
+
+### 【判决与转向】
+- **Part A 判决（负结果）**：仅有视觉而缺乏资源传感时（`vis_only`），不仅食草竞争被 `exp1a_blind` 击败（`0.2155`），捕食者竞争（`0.3672`）与混合群体（`0.4116`）同样未能稳定战胜盲游捕食者。
+- **Part B 判决（`N=5` 强确认 + 真实行为机制转向 Klinokinesis/ARS）**：
+  1. 在快漂移高移动耗能（`basal=0.004, move=0.25, drift=2000`）纯食草竞争中，仅凭 1 维脚下资源感知（`ext_ortho_only`）以 **`0.6584`（13/15 场、4/5 种子）**、3 维资源感知（`ext_res_only`）以 **`0.6008`（12/15 场、4/5 种子）** 在独立 `N=5` 样本上稳定击败 `ext_blind`。
+  2. 探针揭示：闭环个体真正反复进化出的不是“绿洲刹车（降推力）”，而是 **5/5 种子一致出现的区域限制性转向（ARS / Klinokinesis：`delta_turn_abs_rich_minus_desert > 0`）**——在荒漠里低角速度直线冲刺穿越，进入富饶绿洲后大幅提高转向角打转滞留。
+- **转向 Cycle 21（活体物理空间滞留验证 + 10% ESS 双向入侵 + 2× 漂移 OOD 测试）**：在 Cycle 20 Part B 现成 15 个检查点上直接检验：(1) 500-tick 活体仿真中 `ext_ortho_only / ext_res_only` 是否确实比 `ext_blind` 拥有更高的绿洲滞留率、更高的富区 `|turn|` 与更直的荒漠轨迹；(2) `20 vs 180`（10% 少数派）双向 ESS 入侵（5,000 ticks）；(3) 未见过的 `drift=1000.0`（2× 加速漂移）OOD 竞赛鲁棒性。
+
+
+---
+
+## Cycle 21：活体机制拆解、10% 少数派 ESS 入侵与 2× 快漂移 OOD 检验（Colab T4）
+
+### 【原始现象与困惑】
+Cycle 20 Part B 在受控探针（固定内能 `e_frac=0.6`）下发现 `ext_res_only` 与 `ext_ortho_only` 全部 5/5 种子进化出“富区急转、荒漠直走”的转向调制（ARS / Klinokinesis），且在 `grazers_only` 以 `0.601 / 0.658`（4/5 种子）击败 `ext_blind`。需要验证三件事：(1) 在真实物理自由运行中，这种行为是否真的提高了绿洲滞留与净繁殖优势，还是开环盲游靠自身内能变化也能做出类似空间统计？(2) 10% 少数派下，闭环能否入侵盲游、盲游能否反向入侵闭环（ESS 稳定性）？(3) 把漂移速度推高到未见过的 2×（`drift=1000.0`），优势是否坍塌？
+
+### 【假说与竞争解释】
+- **正面假说（ARS 净节流与进化稳态 ESS）**：`ext_ortho_only` / `ext_res_only` 能靠感知驱动的 ARS 维持更高净繁殖效率；作为 `10%` 少数派能成功入侵 `90%` `ext_blind` 群体，而 `10% ext_blind` 无法反侵；且在未见过的 `drift=1000` 快漂移下依然保持领先。
+- **竞争解释（内能反馈拟态假说）**：由于所有个体（包括 `ext_blind`）都能感知自身内能比例 `e_frac`（`[21]` 维本体感觉），`ext_blind` 在绿洲进食后也可能因 `e_frac` 升高而自发降速/多转向，使活体空间指标看似相似；同时个别进化掉队种子（如 `s1402`）在 ESS 入侵中仍可能被 `blind` 反杀。
+
+### 【最小证伪实验】
+直接复用 Cycle 20 Part B 落盘的 15 个终态检查点（`ext_res_only, ext_ortho_only, ext_blind × s1401..1405`）：
+1. **500-tick 活体物理空间机制审计**：每组抽至多 100 只食草者放入独立世界（`freeze_brain=1`），按局域环境网格分为 `rich`（`carrying_cap > 0.5 * max_cap`）与 `desert`（`< 0.1 * max_cap`），记录 `frac_in_rich`, `speed_rich/desert`, `turn_abs_rich/desert`, `mean_energy_intake`, `pop_end`。
+2. **10% 少数派双向 ESS 入侵（5,000 ticks, `20 vs 180`, 5 种子 × 3 重复）**：测试 `ortho -> blind`、`blind -> ortho`、`res -> blind`、`blind -> res`。
+3. **2× 未见过快漂移 OOD 对抗（`oasis_drift_period=1000.0`, 3,000 ticks, `64 vs 64`, 5 种子 × 3 重复）**：`ood_ortho_vs_blind` 与 `ood_res_vs_blind`。
+
+### 【原始数据】
+- 运行总耗时：`252.8s`（全部审计与对抗 `max |rel_res| = 1.91e-06 < 1e-4`）。
+- **Part 1（500-tick 活体空间审计均值，5 种子平均）**：
+  - `ext_res_only`: `frac_in_rich=0.1800`, `speed_rich=1.7182`, `speed_desert=1.8419`, `turn_abs_rich=0.0971`, `turn_abs_desert=0.0621`, `mean_energy_intake=0.07061`, `pop_end=[645, 428, 497, 545, 681]`（均值 `559.2`）。
+  - `ext_ortho_only`: `frac_in_rich=0.1803`, `speed_rich=1.6437`, `speed_desert=1.7772`, `turn_abs_rich=0.0892`, `turn_abs_desert=0.0550`, `mean_energy_intake=0.06986`, `pop_end=[605, 552, 418, 528, 692]`（均值 `559.0`）。
+  - **`ext_blind`（关键反事实发现）**：`frac_in_rich=0.1840`, `speed_rich=1.7538`, `speed_desert=1.9327`, `turn_abs_rich=0.1044`, `turn_abs_desert=0.0676`, `mean_energy_intake=0.07521`, `pop_end=[421, 578, 498, 487, 520]`（均值 `500.8`）。
+- **Part 2（10% ESS 双向入侵，基准 `0.10`，5 种子 × 3 重复）**：
+  - `invade_ortho_into_blind`: **`pooled = 0.2718`**（`s1401=0.3271`, `s1402=0.0243`, `s1403=0.1457`, `s1404=0.2816`, `s1405=0.5803`；4/5 种子、10/15 场扩展超过 `0.10`）。
+  - `invade_blind_into_ortho`: **`pooled = 0.0775`**（`s1401=0.0056`, `s1402=0.1586`, `s1403=0.1080`, `s1404=0.1062`, `s1405=0.0093`；9/15 场跌破 `0.10`，4/15 场彻底灭绝为 `0.0`）。
+  - `invade_res_into_blind`: **`pooled = 0.2474`**（`s1401=0.1130`, `s1402=0.0205`, `s1403=0.1862`, `s1404=0.3619`, `s1405=0.5553`；4/5 种子扩展）。
+  - `invade_blind_into_res`: **`pooled = 0.0862`**（在 `s1401, 1403, 1404, 1405` 4/5 种子被完全遏制 `0.0013..0.0581`，仅在掉队种子 `s1402` 反侵 `0.3550`）。
+- **Part 3（`drift=1000.0` 2× 快漂移 OOD，64v64）**：
+  - `ood_ortho_vs_blind`: **`pooled = 0.6440`**（`s1401=0.7136`, `s1402=0.4488`, `s1403=0.4870`, `s1404=0.7078`, `s1405=0.8630`）。
+  - `ood_res_vs_blind`: **`pooled = 0.6312`**（`s1401=0.6885`, `s1402=0.1724`, `s1403=0.6357`, `s1404=0.7501`, `s1405=0.9095`；相比 `drift=2000` 的 `0.6008` 不降反升）。
+
+### 【判决与转向】
+1. **活体物理审计给出极重要修正（内部能量本体感觉的“伪空间 ARS”）**：`ext_blind` 虽然在恒定内能探针下 `delta_turn = 0`，但在真实活体跑动中同样呈现 `turn_abs_rich > turn_abs_desert`（`0.1044 > 0.0676`）与 `speed_rich < speed_desert`（`1.754 < 1.933`），甚至略高的总进食量 `0.0752`！原因在于摄食改变了内能 `e_frac`（`[21]` 维），经由内能反馈也可在富区产生相关性滞留。但外部资源感知带来的**更低总体耗能速度**（`ext_ortho_only` `1.644 / 1.777`）换来了更高净种群增长（`559` vs `501`），并在直接争夺同一漂移绿洲资源时转化为统计优势。
+2. **ESS 不对称性与 2× OOD 鲁棒性成立（伴随清晰的 4/5 随机演化边界）**：无论 `10%` 入侵（`0.272 / 0.247` vs `blind` 反侵 `0.078 / 0.086`）还是 2× 快漂移 OOD（`0.644 / 0.631`），极简资源感知群体总体胜出；但掉队种子 `s1402` 的持续失败如实表明，随机突变演化出的优势是**群体概率主导（~80% 种子）**而非确定性必然。
+- **转向 Cycle 22（旗舰完整轨迹 + 22 轮总综合闭环）**：按计划选取表现突出且兼具双物种生态分化的 `ext_ortho_only`（`seed=1404`）运行带完整轨迹帧、指标、CIC 与 Arena 的 50,000-tick 旗舰实验，并在 `research_log.md` 补全全部 22 轮科学总结。
+
+
+---
+
+## Cycle 22：旗舰完整轨迹实验与 22 轮探索总复盘（Colab T4）
+
+### 【原始现象与困惑】
+在 Cycle 18–21 明确识别出“极简资源通道（`obs_channel_mask=3`）在快漂移高移动耗能区击败 `blind` 并伴随双向生态稳态”后，前 4 轮多采用 `--no-frames` 快速演化模式，缺少一轮按完整 CLI 管线保存帧轨迹（`frames.bin`）、全周期指标流（`metrics.jsonl`）、谱系、CIC 与 Arena 对照的完整样本，且需要把全部 22 轮被证伪、幸存与未解问题系统收敛成科学总结。
+
+### 【假说与竞争解释】
+- **正面假说**：旗舰配置（`exp1a, seed=1404, ext_ortho_only`, 50,000 ticks）能通过完整 CLI 流程在严格能量守恒（`|rel_res| < 1e-4`）下同时保持双物种共存（`ashmans_d > 5`）与绿洲滞留行为提升（`arena mean_time_in_island` 高于第 0 代随机脑）。
+- **竞争解释**：单粒种子（如 `1404`）在默认 CLI 分块抽样/初始化下可能出现与批处理脚本略有不同的随机轨道，需原样记录并交叉核对实际产出指标（不强行对齐）。
+
+### 【最小证伪实验】
+先核对 `python -m evo_lab.run --help`（commit `c06ac42`），再用正式入口执行：
+```bash
+python -m evo_lab.run --experiment exp1a --ticks 50000 --seed 1404 \
+  --frame-interval 100 --metric-interval 250 --run-cic --run-arena \
+  --out /content/evo-lab/runs/cycle22_flagship_s1404 \
+  --override obs_channel_mask=3 --override basal_cost_coeff=0.004 \
+  --override move_cost_coeff=0.25 --override oasis_drift_period=2000.0 \
+  --override desert_zero_clamp=0.0 --override oasis_desert_floor=0.0 \
+  --override oasis_sharpness=6.0 --override resource_carrying_cap=18.0 \
+  --override sensor_dist_add=14.0
+```
+同时在 `checkpoint_final.npz` 上补跑 `evaluate_visual_counterfactuals`。
+
+### 【原始数据】
+- 运行总耗时：`70.4s`（`1490.5 ticks/s`），生成 `frames.bin (14M)`, `lineage.json (3.4M)`, `checkpoint_final.npz (2.6M)`, `metrics.jsonl (324K, 200 rows)`, `arena_compare.json (217K)`, `frame_index.json (37K)`, `manifest.json (10K)`。
+- **守恒与生态终态（tick 50,000）**：
+  - `pop=147` (`frac_grazer=0.7551`, `frac_predator=0.2381`, `ashmans_d=19.150`, `alpha_gap=0.9056`, `predation_ratio=0.4399`)。
+  - `energy_residual=-0.039453`, `rel_energy_residual=-5.18e-06`；全部 200 行 `metrics.jsonl` 的 `max_abs_rel_energy_residual = 9.595e-06 < 1e-4`。
+  - `hue_species_dist=0.1746` 与中性参照 `neu_species_dist=0.2035` 相近，`hue_alpha_corr=0.4430` 仍低于 `neutral_hue_alpha_corr=0.5957`。
+- **Arena 与 CIC**：
+  - `Arena Forage`：`mean_time_in_island` 从 `gen0=0.0663` 升至 `evolved=0.1104`（绿洲驻留率 **1.67×**），但因总体降低推力节流，`mean_food_eaten` 为 `gen0=43.24 vs evolved=41.04`；`Plume delta_dist`：`gen0=24.18 vs evolved=35.51`。
+  - `CIC`：`valid=True, n=128, l2_c1=0.2343, bias_c1=-0.0001 (p=0.9832), l2_c2=0.2067, bias_c2=0.0246 (p=5.884e-17)`（注：因 `obs_channel_mask=3` 屏蔽了 `[3:9]` 化学传感器通道，该项仅记录工具链原始读数，不作为化学通信证据）。
+- **`evaluate_visual_counterfactuals`**：
+  - 食草者（`n=111`）：`void_baseline.thrust=0.3200, turn_abs=0.1679, bite=0.0`；`delta_turn_abs_rich_minus_desert = +0.08297`（`turn_abs_rich=0.2136 > desert=0.1306`），`delta_thrust_rich_minus_desert = +0.04324 (p=2.92e-34)`。
+  - 捕食者（`n=35`）：`void_baseline.thrust=0.2610, turn_abs=0.1191, bite=0.9856`；`delta_turn_abs_rich_minus_desert = +0.08274`，`delta_thrust_rich_minus_desert = +0.05683 (p=4.50e-17)`。
+
+### 【判决与转向】
+Cycle 22 完整 CLI 流水线与 200 期追踪验证了该演化生态的严格能量守恒（`< 1e-5`）、双物种稳态分化（`Ashman D = 19.15`）及绿洲驻留提升（`1.67×`）。
+
+---
+
+## 22 轮夜间探索总复盘（Synthesis Across Cycles 1–22）
+
+经过 22 轮“观察 → 质疑 → 竞争假说 → 证伪对照 → T4 实测 → 归因转向”的严格循环（每轮均先保证本地 `pytest` 全过与物理 `|rel_energy_residual| < 1e-4`），整套具身演化系统的真实机制边界可概括如下：
+
+### 一、已被证伪的“伪涌现”与工程假象
+1. **化学信号通信假象（Cycles 1, 5）**：在提升信号分泌热力学代价（`emit_cost_coeff=0.15`）后，信号场分泌几乎归零（`0.0048~0.0098`），个体与资源/捕食者的互信息长期贴地（`MI ~ 0.001–0.004`），无语义化学通信涌现。
+2. **普遍贝茨氏拟态与视觉驱动色相聚合假象（Cycles 1, 2, 4, 6, 7）**：引入严格不入传感器的中性对比基因 `neutral_tag` 后，中性基因同样出现 `0.37~0.77` 的假 `hue_alpha_corr`（源于克隆瓶颈与谱系漂变）；预注册新种子 `[501..504]`（Cycle 7）彻底证伪普遍拟态假说（`t5k_d_hue=0.230 vs 0.210, p=0.754`，原本看似稳定的 `p_opp_tb` 在 `3/4` 新种子反转）。
+3. **单一视觉通道在标准随机演化下难以打败盲游（Cycles 10–13B, 17, 20A）**：即使只保留视觉（`vis_only`, `obs_channel_mask=2`），在标准 `exp1a` 上也未能在 `grazers_only`（`0.2155`）或 `predators_only`（`0.3672`）稳定击败开环 `blind`。Cycle 17 进一步拆穿了部分高代价下看似“智能近邻避让”的假象（如 `s1104` `d4_minus_void=-0.3309`）：它实为“同色抑咬”在食草者与捕食者色相高度重合时的自我束缚，在同场对决中 `12/12` 负样本全部被 `blind` 淘汰；唯独真正进化出近距正门控咬合的 `s1103`（`+0.0611`）以 `full_share_clade=1.0 (3/3)` 击败了 `blind`。
+4. **活体轨迹中由“内能本体感觉”制造的伪外感 ARS（Cycle 21 Part 1）**：在 Cycle 21 的 500-tick 活体空间审计中，哪怕完全剥离外部传感器的 `ext_blind` 也呈现 `turn_abs_rich > turn_abs_desert`（`0.1044 > 0.0676`）与 `speed_rich < speed_desert`（`1.754 < 1.933`），原因是进食改变第 21 维内能 `e_frac` 经本体感觉反馈造成空间统计相关性；但 `ext_blind` 在受控固定内能探针下响应严格为 `0.0`，且活体耗能速度偏高导致净种群低于极简外感群（`501` vs `559`）。
+
+### 二、经过多次证伪后依然幸存的真实规律
+1. **物种分化主因是物理体型几何而非“纯策略权衡”（Cycles 3, 7）**：即便 `gamma=1.0` 线性摄食权衡也能 `3/3` 分化出捕食者与食草者，真正驱动者是体型 `size` 优势（`freeze_size` 使捕食者坍塌至 `1.2~2.4%`）、咬合体型指数 `bite_size_exp=1.0` 与同类相残能量闭环（`disable_cannibalism=1` 直接令 `8/8` 捕食者崩至 `0~0.9%`）。
+2. **咬合代价峭壁上的演化滞后环（Evolutionary Hysteresis, Cycles 9, 14–16）**：从 0 代起跑时，捕食者在 `bite_cost_coeff ≈ 0.08` 遭遇鞍结相变（`>=0.12` 时 `5/5` 灭绝）；但通过渐进梯度演化继承的已成型捕食者谱系，能 `11/11` 存活于 `bc=0.25`、并 `8/8` 稳居 `bc=0.45` 高压区。
+3. **高维感官维数诅咒 & 通道剥离打破“开环盲游不败悖论”（Cycles 10–13B, 18–21）**：24 维全传感 `full_ctrnn` 从 0 代演化时屡战屡败于 48 维无外感 `blind`（`15/15, 24/27, 18/18`），甚至在 Cycle 18–19 被极简资源通道群以 `0.978~0.993` 彻底碾压；一旦通过 `obs_channel_mask` 屏蔽化学与视觉干扰、只留极简资源通道（尤其是 1 维脚下资源 `ortho_only` 或 3 维 `res_only`），闭环个体在 Cycle 18 严酷荒漠（`0.646 / 0.656`）及 Cycle 20B 极端快漂移高移动耗能区（`N=5`: `ext_ortho_only=0.6584`, `13/15` 场胜出；`ext_res_only=0.6008`, `12/15` 场胜出）正面对决击败 `ext_blind`。Cycle 21 进一步证实其具备不对称 10% 少数派 ESS 入侵优势（`0.272 / 0.247` vs `blind` 反侵 `0.078 / 0.086`）并在 2× 快漂移未见分布（`drift=1000`）下保持 `0.644 / 0.631` 胜率。
+
+### 三、依然未解的新问题
+1. **约 20% 随机种子掉队边界（如 `s1402`）**：为何在 `Cycle 20B–21` 中 `4/5` 种子闭环全面胜出并遏制 `blind` 反侵，但 `s1402` 始终败于 `ext_blind` 且被 `blind` 反向入侵（`0.355`）？这是遗传漂变卡在次优行为吸收态，还是与特定捕食压力/初始体型分布有关？
+2. **`mixed_all` 的跨营养级混淆**：在同时包含捕食者与食草者的混合对决中，任一方谱系若恰好分化出较多捕食者往往能靠直接捕食压倒只分化食草者的对手，如何剥离“食草觅食适应度”与“捕食者存在红利”仍需专用等比例配对协议。
+3. **从 0 代稳定涌现闭环视觉捕食**：目前仅个别随机种子（如 `s1103`）通过渐进演化跨越了“靠近才咬”正门控吸引子；未来若想让 `full_ctrnn` 无需通道剥离或人为梯度就能从 0 代稳健学会视觉捕猎，高维感知通道的早代优化瓶颈仍是核心障碍。
