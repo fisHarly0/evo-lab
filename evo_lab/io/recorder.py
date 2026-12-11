@@ -160,6 +160,7 @@ class RunRecorder:
             "heading": np.asarray(state.heading),
             "energy": np.asarray(state.energy),
             "body_genes": np.asarray(state.body_genes),
+            "neutral_tag": np.asarray(state.neutral_tag),
             "brain_weights": np.asarray(state.brain_weights),
             "hidden": np.asarray(state.hidden),
             "last_actions": np.asarray(state.last_actions),

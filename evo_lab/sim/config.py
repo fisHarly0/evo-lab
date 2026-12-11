@@ -48,6 +48,7 @@ class SimParams(NamedTuple):
     graze_rate: float = 0.45
     graze_assim_eff: float = 0.85
     bite_power: float = 3.2
+    bite_size_exp: float = 1.8
     bite_range_margin: float = 2.0
     bite_cone_cos: float = 0.25
     predation_max_eff: float = 0.8
@@ -69,6 +70,10 @@ class SimParams(NamedTuple):
     pheromone_sense_scale: float = 1.0
     pheromone_shuffle_null: int = 0
     hue_sense_scale: float = 1.0
+    hue_same_scale: float = 1.0
+    hue_abs_scale: float = 1.0
+    freeze_size: int = 0
+    freeze_brain: int = 0
     closed_box: int = 0
 
 

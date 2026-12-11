@@ -159,6 +159,7 @@ def init_world(
     init_alpha = jnp.full((n_max,), 0.05, dtype=jnp.float32)
     init_repro = jnp.full((n_max,), 0.40, dtype=jnp.float32)
     init_hue = jnp.full((n_max,), 0.35, dtype=jnp.float32)
+    neutral_tag = jnp.full((n_max,), 0.35, dtype=jnp.float32)
     body_genes = jnp.stack([init_size, init_alpha, init_repro, init_hue], axis=-1)
 
     init_energy_val = 0.65 * params.max_internal_energy_per_mass * (2.0 ** 2)
@@ -191,6 +192,7 @@ def init_world(
         heading=heading,
         energy=energy,
         body_genes=body_genes,
+        neutral_tag=neutral_tag,
         brain_weights=brain_weights,
         hidden=hidden,
         last_actions=last_actions,
@@ -278,10 +280,10 @@ def build_observations(
         rel_sz = jnp.where(has_nbr, (size[nearest_idx] - size) / 4.0, 0.0)
         same_color = jnp.where(
             has_nbr, jnp.cos(2.0 * jnp.pi * (hue[nearest_idx] - hue)), 0.0
-        ) * params.hue_sense_scale
+        ) * (params.hue_sense_scale * params.hue_same_scale)
         other_hue_cos = jnp.where(
             has_nbr, jnp.cos(2.0 * jnp.pi * hue[nearest_idx]), 0.0
-        ) * params.hue_sense_scale
+        ) * (params.hue_sense_scale * params.hue_abs_scale)
         sector_feats.append(inv_d)
         sector_feats.append(rel_sz)
         sector_feats.append(same_color)
@@ -423,7 +425,7 @@ def step_world(
 
     raw_bite_dmg = jnp.where(
         has_target,
-        bite * params.bite_power * jnp.power(size, 1.8) * params.dt,
+        bite * params.bite_power * jnp.power(size, params.bite_size_exp) * params.dt,
         0.0,
     )
     incoming_dmg = jnp.zeros((n_max,), dtype=jnp.float32).at[target_idx].add(raw_bite_dmg)
@@ -496,24 +498,32 @@ def step_world(
     bite_target_after_death = jnp.where(alive_after_death, bite_target_id, jnp.int32(0))
 
     # 7. Asexual Reproduction + Gaussian Mutation (bijective rank pairing, zero collisions)
-    k_mut_body, k_jump, k_mut_mask, k_mut_brain, k_jitter, k_next = jax.random.split(
-        state.rng_key, 6
+    k_mut_body, k_jump, k_mut_neutral, k_mut_mask, k_mut_brain, k_jitter, k_next = jax.random.split(
+        state.rng_key, 7
     )
     n_params = brain_weights_dim = state.brain_weights.shape[1]
 
     body_noise = jax.random.normal(k_mut_body, (n_max, 4), dtype=jnp.float32)
     is_jump = jax.random.bernoulli(k_jump, p=params.alpha_jump_prob, shape=(n_max,))
     alpha_std = jnp.where(is_jump, params.alpha_jump_std, params.mutation_std_body)
-    child_size = jnp.clip(
-        size + body_noise[:, 0] * params.mutation_std_body,
-        params.size_min,
-        params.size_max,
+    child_size = jnp.where(
+        params.freeze_size == 1,
+        size,
+        jnp.clip(
+            size + body_noise[:, 0] * params.mutation_std_body,
+            params.size_min,
+            params.size_max,
+        ),
     )
     child_alpha = jnp.clip(alpha + body_noise[:, 1] * alpha_std, 0.0, 1.0)
     child_repro = jnp.clip(
         repro_share + body_noise[:, 2] * params.mutation_std_body, 0.30, 0.65
     )
     child_hue = (hue + body_noise[:, 3] * params.mutation_std_hue) % 1.0
+    child_neutral = (
+        state.neutral_tag
+        + jax.random.normal(k_mut_neutral, (n_max,), dtype=jnp.float32) * params.mutation_std_hue
+    ) % 1.0
     child_body = jnp.stack([child_size, child_alpha, child_repro, child_hue], axis=-1)
     child_struct = structural_energy(child_size, params)
 
@@ -523,7 +533,11 @@ def step_world(
     brain_noise = jax.random.normal(
         k_mut_brain, (n_max, n_params), dtype=jnp.float32
     ) * params.mutation_std_brain
-    child_brain = state.brain_weights + mut_mask * brain_noise
+    child_brain = jnp.where(
+        params.freeze_brain == 1,
+        state.brain_weights,
+        state.brain_weights + mut_mask * brain_noise,
+    )
 
     transfer_cand = repro_share * energy_after_death
     req_thresh = (
@@ -591,6 +605,9 @@ def step_world(
     body_final = state.body_genes.at[slot_order].set(
         jnp.where(valid_pair[:, None], child_body[parent_order], state.body_genes[slot_order])
     )
+    neutral_tag_final = state.neutral_tag.at[slot_order].set(
+        jnp.where(valid_pair, child_neutral[parent_order], state.neutral_tag[slot_order])
+    )
     brain_final = state.brain_weights.at[slot_order].set(
         jnp.where(valid_pair[:, None], child_brain[parent_order], state.brain_weights[slot_order])
     )
@@ -649,6 +666,7 @@ def step_world(
         heading=heading_final,
         energy=energy_final,
         body_genes=body_final,
+        neutral_tag=neutral_tag_final,
         brain_weights=brain_final,
         hidden=hidden_final,
         last_actions=actions_final,

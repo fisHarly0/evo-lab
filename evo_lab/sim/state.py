@@ -20,6 +20,7 @@ class WorldState(NamedTuple):
     heading: jnp.ndarray        # float32 [N]
     energy: jnp.ndarray         # float32 [N] (internal energy)
     body_genes: jnp.ndarray     # float32 [N, 4] -> [size, trophic_alpha, repro_share, body_hue]
+    neutral_tag: jnp.ndarray    # float32 [N] un-sensed neutral circular tag in [0, 1)
     brain_weights: jnp.ndarray  # float32 [N, P]
     hidden: jnp.ndarray         # float32 [N, H]
     last_actions: jnp.ndarray   # float32 [N, 5]

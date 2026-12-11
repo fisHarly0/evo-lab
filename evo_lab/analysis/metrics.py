@@ -82,6 +82,23 @@ def _binned_mutual_info(x: np.ndarray, y: np.ndarray, bins: int = 8) -> float:
     return max(0.0, mi)
 
 
+def _circular_hue_stats(hue_arr: np.ndarray, alpha_arr: np.ndarray) -> tuple[float, float]:
+    """Compute circular diversity (1 - R) and max(|corr(cos, alpha)|, |corr(sin, alpha)|)."""
+    if hue_arr.size == 0:
+        return 0.0, 0.0
+    angles = 2.0 * np.pi * hue_arr
+    diversity = float(1.0 - np.abs(np.mean(np.exp(1j * angles))))
+    if float(np.std(alpha_arr)) > 1e-6 and float(np.std(hue_arr)) > 1e-6:
+        c_h = np.cos(angles)
+        s_h = np.sin(angles)
+        r_cos = abs(float(np.corrcoef(c_h, alpha_arr)[0, 1])) if float(np.std(c_h)) > 1e-6 else 0.0
+        r_sin = abs(float(np.corrcoef(s_h, alpha_arr)[0, 1])) if float(np.std(s_h)) > 1e-6 else 0.0
+        corr = float(np.clip(max(r_cos, r_sin), 0.0, 1.0))
+    else:
+        corr = 0.0
+    return diversity, corr
+
+
 def compute_metrics(
     state: WorldState,
     chunk_stats: StepStats,
@@ -107,6 +124,11 @@ def compute_metrics(
         size_alive = body[alive, 0]
         alpha_alive = body[alive, 1]
         hue_alive = body[alive, 3]
+        neutral_alive = (
+            np.asarray(state.neutral_tag, dtype=np.float32)[alive]
+            if hasattr(state, "neutral_tag")
+            else np.full_like(hue_alive, 0.35)
+        )
         struct_alive = np.asarray(structural_energy(size_alive, params), dtype=np.float64)
         agent_energy = float(np.sum(energy[alive].astype(np.float64) + struct_alive))
 
@@ -120,17 +142,9 @@ def compute_metrics(
         size_mean = float(np.mean(size_alive))
         size_std = float(np.std(size_alive))
 
-        # Circular hue diversity and hue-trophic correlation
-        hue_angles = 2.0 * np.pi * hue_alive
-        hue_diversity = float(1.0 - np.abs(np.mean(np.exp(1j * hue_angles))))
-        if float(np.std(alpha_alive)) > 1e-6 and float(np.std(hue_alive)) > 1e-6:
-            c_h = np.cos(hue_angles)
-            s_h = np.sin(hue_angles)
-            r_cos = abs(float(np.corrcoef(c_h, alpha_alive)[0, 1])) if float(np.std(c_h)) > 1e-6 else 0.0
-            r_sin = abs(float(np.corrcoef(s_h, alpha_alive)[0, 1])) if float(np.std(s_h)) > 1e-6 else 0.0
-            hue_alpha_corr = float(np.clip(max(r_cos, r_sin), 0.0, 1.0))
-        else:
-            hue_alpha_corr = 0.0
+        # Circular hue diversity and hue-trophic correlation (plus within-run neutral control)
+        hue_diversity, hue_alpha_corr = _circular_hue_stats(hue_alive, alpha_alive)
+        neutral_hue_diversity, neutral_hue_alpha_corr = _circular_hue_stats(neutral_alive, alpha_alive)
 
         # MODES-inspired phylogeny & trait divergence
         clades_alive = np.asarray(state.clade_id, dtype=np.int32)[alive]
@@ -165,6 +179,8 @@ def compute_metrics(
         size_std = 0.0
         hue_diversity = 0.0
         hue_alpha_corr = 0.0
+        neutral_hue_diversity = 0.0
+        neutral_hue_alpha_corr = 0.0
         active_clades = 0
         clade_entropy = 0.0
         mean_age = 0.0
@@ -201,6 +217,8 @@ def compute_metrics(
         "size_std": size_std,
         "hue_diversity": hue_diversity,
         "hue_alpha_corr": hue_alpha_corr,
+        "neutral_hue_diversity": neutral_hue_diversity,
+        "neutral_hue_alpha_corr": neutral_hue_alpha_corr,
         "oasis_phase": float((tick / params.oasis_drift_period) % 1.0) if params.oasis_drift_period > 0.0 else 0.0,
         "graze_flow": graze_flow,
         "predation_flow": predation_flow,

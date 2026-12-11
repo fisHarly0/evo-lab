@@ -251,3 +251,53 @@ def test_lethal_predation_meat_conservation() -> None:
     assert float(stats.predation_flow) > 5.0  # drained internal + 0.75 * struct(2.0)=9.0 meat!
     metrics = compute_metrics(s1, stats, params, shape.world_size)
     assert abs(metrics["rel_energy_residual"]) < 1e-6
+
+
+def test_neutral_tag_and_ablation_switches() -> None:
+    shape = WorldShape(max_agents=32, grid_size=16, world_size=128.0)
+    params = make_preset("exp1a")
+    s0 = init_world(shape, params, seed=55, init_pop=12)
+
+    # Changing neutral_tag must yield bit-identical observations
+    n = shape.max_agents
+    dx = jnp.zeros((n, n), dtype=jnp.float32)
+    dy = jnp.zeros((n, n), dtype=jnp.float32)
+    dist = jnp.full((n, n), 12.0, dtype=jnp.float32)
+    cos_rel = jnp.ones((n, n), dtype=jnp.float32)
+    sin_rel = jnp.zeros((n, n), dtype=jnp.float32)
+
+    s_alt = s0._replace(neutral_tag=jnp.linspace(0.0, 0.99, n, dtype=jnp.float32))
+    obs0 = np.asarray(build_observations(s0, params, shape, dx, dy, dist, cos_rel, sin_rel))
+    obs1 = np.asarray(build_observations(s_alt, params, shape, dx, dy, dist, cos_rel, sin_rel))
+    np.testing.assert_array_equal(obs0, obs1)
+
+    # Hue channel sub-switches
+    p_same_only = params._replace(hue_abs_scale=0.0)
+    p_abs_only = params._replace(hue_same_scale=0.0)
+    obs_same = np.asarray(build_observations(s0, p_same_only, shape, dx, dy, dist, cos_rel, sin_rel))
+    obs_abs = np.asarray(build_observations(s0, p_abs_only, shape, dx, dy, dist, cos_rel, sin_rel))
+    np.testing.assert_allclose(obs_same[:12, 12], 0.0, atol=1e-7)  # other_hue_cos zeroed
+    np.testing.assert_allclose(obs_abs[:12, 11], 0.0, atol=1e-7)   # same_color zeroed
+
+    # freeze_size and freeze_brain preserve size=2.0 and parent weights across births, while neutral_tag diverges
+    from evo_lab.sim.world import compute_total_energy
+
+    high_e = jnp.where(s0.alive, 45.0, 0.0).astype(jnp.float32)
+    s0_he = s0._replace(energy=high_e)
+    s0_he = s0_he._replace(initial_total_energy=compute_total_energy(s0_he, params))
+    parent_w_set = {tuple(np.asarray(s0.brain_weights[i]).tolist()) for i in range(12)}
+    p_frozen = params._replace(freeze_size=1, freeze_brain=1, bite_size_exp=1.0)
+    s_rep, st_rep = step_world(s0_he, p_frozen, shape)
+    assert int(st_rep.births) > 0
+    alive_idx = np.flatnonzero(np.asarray(s_rep.alive, dtype=bool))
+    np.testing.assert_allclose(np.asarray(s_rep.body_genes)[alive_idx, 0], 2.0, atol=1e-7)
+    for idx in alive_idx:
+        assert tuple(np.asarray(s_rep.brain_weights[idx]).tolist()) in parent_w_set
+    ntags = np.asarray(s_rep.neutral_tag)[alive_idx]
+    assert bool(np.all((ntags >= 0.0) & (ntags < 1.0)))
+    assert float(np.std(ntags)) > 1e-4
+
+    m = compute_metrics(s_rep, st_rep, p_frozen, shape.world_size)
+    assert abs(m["rel_energy_residual"]) < 1e-5
+    assert "neutral_hue_diversity" in m
+    assert "neutral_hue_alpha_corr" in m

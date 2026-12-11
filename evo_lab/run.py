@@ -29,9 +29,32 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--metric-interval", type=int, default=50)
     parser.add_argument("--frame-interval", type=int, default=50)
     parser.add_argument("--out", type=str, default="runs/smoke")
+    parser.add_argument("--override", action="append", default=[], help="Override SimParams KEY=VAL.")
+    parser.add_argument("--no-frames", action="store_true", help="Skip periodic frames.bin writes (faster sweeps).")
     parser.add_argument("--run-cic", action="store_true", help="Run causal pheromone intervention test at end.")
     parser.add_argument("--run-arena", action="store_true", help="Run Gen-0 vs Evolved controlled arena comparison.")
     return parser.parse_args()
+
+
+def _apply_overrides(params, overrides: list[str]):
+    """Parse KEY=VAL overrides matching SimParams field types."""
+    if not overrides:
+        return params
+    valid_fields = params._asdict()
+    updates = {}
+    for item in overrides:
+        if "=" not in item:
+            raise ValueError(f"Invalid --override {item!r}; expected KEY=VAL")
+        key, raw_val = item.split("=", 1)
+        key = key.strip()
+        if key not in valid_fields:
+            raise ValueError(f"Unknown SimParams field in --override: {key!r}")
+        cur_val = valid_fields[key]
+        if isinstance(cur_val, int) and not isinstance(cur_val, bool):
+            updates[key] = int(float(raw_val))
+        else:
+            updates[key] = float(raw_val)
+    return params._replace(**updates)
 
 
 def main() -> None:
@@ -42,7 +65,7 @@ def main() -> None:
         raise ValueError("--ticks must be positive")
 
     shape = WorldShape(max_agents=args.max_agents)
-    params = make_preset(args.experiment)
+    params = _apply_overrides(make_preset(args.experiment), args.override)
     init_pop = args.init_pop if args.init_pop is not None else min(128, max(16, args.max_agents // 4))
 
     state = init_world(shape, params, seed=args.seed, init_pop=init_pop)
@@ -78,7 +101,7 @@ def main() -> None:
             last_metrics = compute_metrics(state, chunk_stats, params, shape.world_size)
             recorder.record_metrics(last_metrics)
 
-        if ticks_done % args.frame_interval == 0 or ticks_done == args.ticks:
+        if (not args.no_frames) and (ticks_done % args.frame_interval == 0 or ticks_done == args.ticks):
             recorder.record_frame(state)
 
         if int(last_metrics["pop"]) == 0 if last_metrics else False:
