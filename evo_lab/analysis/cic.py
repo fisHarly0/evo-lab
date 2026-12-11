@@ -75,7 +75,7 @@ def _rollout_isolated_agents(
     ) * params.pheromone_sense_scale
 
     size = body_genes[:, 0]
-    sensor_dist = size + 3.0
+    sensor_dist = size + params.sensor_dist_add
     r_norm = jnp.maximum(1.0, params.resource_carrying_cap)
     max_e = jnp.maximum(1e-4, max_internal_energy(size, params))
 

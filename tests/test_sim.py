@@ -365,3 +365,19 @@ def test_cannibalism_blind_and_memoryless_switches() -> None:
     s_a, _ = step_world(s_custom, p_memless, shape)
     s_b, _ = step_world(s_zero_h, p_memless, shape)
     np.testing.assert_allclose(np.asarray(s_a.last_actions), np.asarray(s_b.last_actions), atol=1e-7)
+
+
+def test_oasis_sharpness_and_sensor_span_conservation() -> None:
+    shape = WorldShape(max_agents=64, grid_size=32, world_size=128.0)
+    params = make_preset("exp1a")._replace(
+        oasis_sharpness=8.0,
+        oasis_desert_floor=0.002,
+        sensor_dist_add=14.0,
+        vision_radius=64.0,
+        move_cost_coeff=0.08,
+    )
+    s0 = init_world(shape, params, seed=73, init_pop=32)
+    s1, stats = run_chunk(s0, params, shape, 100)
+    m = compute_metrics(s1, stats, params, shape.world_size)
+    assert abs(m["rel_energy_residual"]) < 1e-5
+    assert float(np.max(s1.carrying_cap)) > 5.0 * float(np.min(s1.carrying_cap))

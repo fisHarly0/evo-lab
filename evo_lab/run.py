@@ -7,6 +7,7 @@ import numpy as np
 
 from evo_lab.analysis.arena import run_arena_comparison
 from evo_lab.analysis.cic import evaluate_cic
+from evo_lab.analysis.diagnostics import load_checkpoint_for_resume
 from evo_lab.analysis.metrics import compute_metrics
 from evo_lab.io.recorder import RunRecorder
 from evo_lab.sim.config import WorldShape, make_preset
@@ -29,6 +30,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--metric-interval", type=int, default=50)
     parser.add_argument("--frame-interval", type=int, default=50)
     parser.add_argument("--out", type=str, default="runs/smoke")
+    parser.add_argument("--resume-from", type=str, default=None, help="Resume evolution from checkpoint_final.npz with clean accounting.")
     parser.add_argument("--override", action="append", default=[], help="Override SimParams KEY=VAL.")
     parser.add_argument("--no-frames", action="store_true", help="Skip periodic frames.bin writes (faster sweeps).")
     parser.add_argument("--run-cic", action="store_true", help="Run causal pheromone intervention test at end.")
@@ -68,7 +70,10 @@ def main() -> None:
     params = _apply_overrides(make_preset(args.experiment), args.override)
     init_pop = args.init_pop if args.init_pop is not None else min(128, max(16, args.max_agents // 4))
 
-    state = init_world(shape, params, seed=args.seed, init_pop=init_pop)
+    if args.resume_from is not None:
+        state = load_checkpoint_for_resume(args.resume_from, shape, params, seed=args.seed)
+    else:
+        state = init_world(shape, params, seed=args.seed, init_pop=init_pop)
     state_gen0 = state
     recorder = RunRecorder(
         out_dir=Path(args.out),

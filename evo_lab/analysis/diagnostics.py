@@ -276,6 +276,29 @@ def load_checkpoint_as_state(
     return WorldState(**fields)
 
 
+def load_checkpoint_for_resume(
+    npz_path: str | Path,
+    shape: Any,
+    params: Any,
+    seed: int = 0,
+) -> Any:
+    """Load checkpoint state for clean resumed/ramped evolution with exact reset accounting."""
+    import jax.numpy as jnp
+    import jax.random as jrandom
+    from evo_lab.sim.world import compute_total_energy
+
+    st = load_checkpoint_as_state(npz_path, shape, params)
+    st = st._replace(
+        tick=jnp.int32(0),
+        cum_solar_in=jnp.float32(0.0),
+        cum_solar_comp=jnp.float32(0.0),
+        cum_heat_out=jnp.float32(0.0),
+        cum_heat_comp=jnp.float32(0.0),
+        rng_key=jrandom.PRNGKey(seed),
+    )
+    return st._replace(initial_total_energy=compute_total_energy(st, params))
+
+
 def evaluate_cic_vs_gen0(
     state_evolved: Any,
     params: Any,
@@ -356,7 +379,7 @@ def _isolated_forage_rollout(
     size = body_genes[:, 0]
     alpha = body_genes[:, 1]
     energy_init = 0.5 * max_internal_energy(size, params)
-    sensor_dist = size + 3.0
+    sensor_dist = size + params.sensor_dist_add
     r_norm = jnp.maximum(1.0, params.resource_carrying_cap)
     max_e = jnp.maximum(1e-4, max_internal_energy(size, params))
     plant_eff = jnp.power(jnp.clip(1.0 - alpha, 0.0, 1.0), params.trophic_tradeoff_gamma)
@@ -688,6 +711,28 @@ def evaluate_visual_counterfactuals(
         a_rr = _probe_batch_actions(wt_j, params, shape, obs_rr, base)
         food_turn_bias = 0.5 * ((a_rl[:, 1] - a_void[:, 1]) - (a_rr[:, 1] - a_void[:, 1]))
 
+        # 1b. Orthokinesis probe: barren desert (r=0.0) vs rich oasis (r=0.8)
+        obs_desert = _make_base_obs(m, r_level=0.0)
+        obs_rich = _make_base_obs(m, r_level=0.8)
+        a_des = _probe_batch_actions(wt_j, params, shape, obs_desert, obs_desert)
+        a_rich = _probe_batch_actions(wt_j, params, shape, obs_rich, obs_rich)
+        d_thrust_rd = a_rich[:, 0] - a_des[:, 0]
+        d_turn_rd = np.abs(a_rich[:, 1]) - np.abs(a_des[:, 1])
+
+        # 1c. Proximity bite probe: smaller neighbor (rel_sz=-0.25, own hue) at d=4 vs d=20 vs void
+        same_own = np.ones((m,), dtype=np.float32) * same_scale
+        abs_own = np.cos(2.0 * np.pi * hues) * abs_scale
+        inv_d4 = 1.0 / (1.0 + 4.0 / 8.0)
+        inv_d20 = 1.0 / (1.0 + 20.0 / 8.0)
+        obs_d4 = base.copy()
+        obs_d4[:, 9:13] = np.stack([np.full(m, inv_d4), np.full(m, -0.25), same_own, abs_own], axis=-1)
+        obs_d20 = base.copy()
+        obs_d20[:, 9:13] = np.stack([np.full(m, inv_d20), np.full(m, -0.25), same_own, abs_own], axis=-1)
+        a_d4 = _probe_batch_actions(wt_j, params, shape, obs_d4, base)
+        a_d20 = _probe_batch_actions(wt_j, params, shape, obs_d20, base)
+        diff_d4_void = a_d4[:, 2] - a_void[:, 2]
+        diff_d4_d20 = a_d4[:, 2] - a_d20[:, 2]
+
         # 2. Size probe (neighbor at dist=8, own hue)
         size_out: dict[str, Any] = {}
         for sz_label, rel_sz in [("smaller_-0.25", -0.25), ("equal_0.0", 0.0), ("larger_+0.25", 0.25)]:
@@ -776,6 +821,24 @@ def evaluate_visual_counterfactuals(
             },
             "food_gradient_turn_bias": round(float(np.mean(food_turn_bias)), 5),
             "food_gradient_turn_bias_p": float(_safe_ttest(food_turn_bias)),
+            "orthokinesis": {
+                "thrust_rich": round(float(np.mean(a_rich[:, 0])), 5),
+                "thrust_desert": round(float(np.mean(a_des[:, 0])), 5),
+                "delta_thrust_rich_minus_desert": round(float(np.mean(d_thrust_rd)), 5),
+                "p_delta_thrust": float(_safe_ttest(d_thrust_rd)),
+                "turn_abs_rich": round(float(np.mean(np.abs(a_rich[:, 1]))), 5),
+                "turn_abs_desert": round(float(np.mean(np.abs(a_des[:, 1]))), 5),
+                "delta_turn_abs_rich_minus_desert": round(float(np.mean(d_turn_rd)), 5),
+            },
+            "proximity_bite_probe": {
+                "bite_d4": round(float(np.mean(a_d4[:, 2])), 5),
+                "bite_d20": round(float(np.mean(a_d20[:, 2])), 5),
+                "bite_void": round(float(np.mean(a_void[:, 2])), 5),
+                "d4_minus_void": round(float(np.mean(diff_d4_void)), 5),
+                "p_d4_minus_void": float(_safe_ttest(diff_d4_void)),
+                "d4_minus_d20": round(float(np.mean(diff_d4_d20)), 5),
+                "p_d4_minus_d20": float(_safe_ttest(diff_d4_d20)),
+            },
             "size_probe": size_out,
             "hue_probe": hue_out,
         }

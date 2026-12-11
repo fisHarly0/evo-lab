@@ -7,11 +7,14 @@ from evo_lab.analysis.diagnostics import (
     evaluate_brain_body_foraging,
     evaluate_cic_vs_gen0,
     evaluate_visual_counterfactuals,
+    load_checkpoint_for_resume,
 )
+from evo_lab.analysis.metrics import compute_metrics
+from evo_lab.io.recorder import RunRecorder
 from evo_lab.run import _apply_overrides
 from evo_lab.sim.brain import brain_param_count
 from evo_lab.sim.config import WorldShape, make_preset
-from evo_lab.sim.world import init_world
+from evo_lab.sim.world import init_world, run_chunk
 
 
 def _make_handcrafted_population(shape: WorldShape, params):
@@ -49,7 +52,7 @@ def _make_handcrafted_population(shape: WorldShape, params):
     return state._replace(body_genes=jnp.asarray(body), brain_weights=jnp.asarray(w))
 
 
-def test_diagnostics_probes_and_overrides() -> None:
+def test_diagnostics_probes_and_overrides(tmp_path) -> None:
     shape = WorldShape(max_agents=32, grid_size=16, world_size=128.0)
     params = _apply_overrides(
         make_preset("exp1a"),
@@ -67,6 +70,20 @@ def test_diagnostics_probes_and_overrides() -> None:
     assert np.isfinite(forage_res["cohorts"]["grazer_brain__grazer_body"]["food_eaten_mean"])
 
     vis_res = evaluate_visual_counterfactuals(st, params, shape, seed=11, max_per_group=8)
-    diff_tb = vis_res["groups"]["evolved_grazers"]["hue_probe"]["rel_sz_0.0"]["opposite_minus_own_turn_bias"]
+    g_vis = vis_res["groups"]["evolved_grazers"]
+    diff_tb = g_vis["hue_probe"]["rel_sz_0.0"]["opposite_minus_own_turn_bias"]
     # For same_color=+1 vs -1 on handcrafted flee-opposite brain, opposite_minus_own_turn_bias must be strongly negative
     assert diff_tb < -0.5
+    assert np.isfinite(g_vis["orthokinesis"]["delta_thrust_rich_minus_desert"])
+    assert np.isfinite(g_vis["proximity_bite_probe"]["d4_minus_void"])
+
+    # Verify save_checkpoint -> load_checkpoint_for_resume -> 100 steps maintains exact energy conservation
+    s_run, _ = run_chunk(init_world(shape, params, seed=91, init_pop=16), params, shape, 50)
+    rec = RunRecorder(tmp_path, "exp1a", 91, shape, params)
+    rec.save_checkpoint(s_run)
+    rec.finalize()
+    p_resumed = params._replace(bite_cost_coeff=0.08)
+    s_resumed = load_checkpoint_for_resume(tmp_path / "checkpoint_final.npz", shape, p_resumed, seed=92)
+    s_next, chunk_stats = run_chunk(s_resumed, p_resumed, shape, 100)
+    m = compute_metrics(s_next, chunk_stats, p_resumed, shape.world_size)
+    assert abs(m["rel_energy_residual"]) < 1e-5

@@ -25,6 +25,10 @@ class SimParams(NamedTuple):
     oasis_drift_period: float = 4000.0
     oasis_season_period: float = 2000.0
     oasis_season_amp: float = 0.25
+    oasis_sharpness: float = 2.5
+    oasis_desert_floor: float = 0.02
+    sensor_dist_add: float = 3.0
+    vision_radius: float = 36.0
     chem_diffusion: float = 0.12
     chem_decay: float = 0.04
 

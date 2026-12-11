@@ -48,9 +48,9 @@ def _build_carrying_cap(
         1.0,
     )
     norm_p = 0.5 * (1.0 + jnp.clip(pattern, -1.0, 1.0))
-    oasis_profile = jnp.power(norm_p, 2.5)
+    oasis_profile = jnp.power(norm_p, params.oasis_sharpness)
     cap = params.resource_carrying_cap * season * (
-        0.02 + params.habitat_heterogeneity * 1.4 * oasis_profile
+        params.oasis_desert_floor + params.habitat_heterogeneity * 1.4 * oasis_profile
     )
     return jnp.maximum(0.05, cap).astype(jnp.float32)
 
@@ -224,7 +224,7 @@ def build_observations(
     n_max = shape.max_agents
     size = state.body_genes[:, 0]
     hue = state.body_genes[:, 3]
-    sensor_dist = size + 3.0
+    sensor_dist = size + params.sensor_dist_add
 
     # 3 spatial sample points per agent: center, front-left (+0.5 rad), front-right (-0.5 rad)
     ang_c = state.heading
@@ -260,7 +260,7 @@ def build_observations(
 
     # 3 egocentric neighbor sectors: center, left, right
     valid_other = state.alive[:, None] & state.alive[None, :] & (~jnp.eye(n_max, dtype=jnp.bool_))
-    in_range = valid_other & (dist <= VISION_RADIUS)
+    in_range = valid_other & (dist <= params.vision_radius)
 
     rel_angle = jnp.arctan2(sin_rel, cos_rel)
     half_center = jnp.pi / 6.0
