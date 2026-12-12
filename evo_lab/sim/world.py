@@ -420,11 +420,12 @@ def step_world(
         0.0,
     )
 
-    avail_total = jnp.maximum(0.0, state.energy + structural_energy(size, params))
-    actual_cost = jnp.where(state.alive, jnp.minimum(avail_total, total_cost), 0.0)
-    starved_by_cost = state.alive & (total_cost > avail_total)
-
-    energy = state.energy - actual_cost
+    struct_e = structural_energy(size, params)
+    avail_total = jnp.maximum(0.0, state.energy + struct_e)
+    raw_e_after_cost = state.energy - total_cost
+    starved_by_cost = state.alive & ((total_cost >= avail_total) | (raw_e_after_cost <= -struct_e))
+    actual_cost = jnp.where(starved_by_cost, avail_total, jnp.where(state.alive, total_cost, 0.0))
+    energy = jnp.where(starved_by_cost, -struct_e, jnp.where(state.alive, raw_e_after_cost, 0.0))
     heat_step = jnp.sum(actual_cost)
 
     # Grid indices for current tick interactions
@@ -523,34 +524,52 @@ def step_world(
     heat_step = heat_step + jnp.sum(meat_share - meat_gain)
     eaten_struct = jnp.zeros((n_max,), dtype=jnp.float32).at[target_idx].add(meat_share)
 
+    pred_total_gain = pred_gain + meat_gain
+    predator_assim_step = jnp.sum(
+        jnp.where(state.alive & (alpha > 0.65), pred_total_gain, 0.0)
+    )
+    predator_on_grazer_assim_step = jnp.sum(
+        jnp.where(
+            state.alive & has_target & (alpha > 0.65) & (alpha[target_idx] < 0.25),
+            pred_total_gain,
+            0.0,
+        )
+    )
+
     bite_hit = has_target & ((extracted_by_attacker + meat_share) > 1e-6)
     bite_target_id = jnp.where(bite_hit, state.agent_id[target_idx], jnp.int32(0))
 
-    # Chemical defense poisoning (lethal threshold separated from non-negative energy dissipation)
+    # Chemical defense poisoning (causal attribution separated from already-dying states)
     victim_toxin = jnp.where(
         (params.evolve_toxin == 1) & has_target,
         state.toxin_gene[target_idx],
         0.0,
     )
     raw_poison = params.toxin_damage_coeff * victim_toxin * (extracted_by_attacker + meat_share)
-    killed_by_poison = (
+    energy_before_poison = energy
+    already_dying = state.alive & (killed_by_bite | starved_by_cost | (energy_before_poison <= 0.0))
+    poison_reached_threshold = (
         state.alive
         & (params.evolve_toxin == 1)
         & (raw_poison > 1e-6)
-        & (raw_poison >= jnp.maximum(0.0, energy))
+        & (raw_poison >= jnp.maximum(0.0, energy_before_poison))
     )
     actual_poison = jnp.where(
         state.alive,
-        jnp.minimum(jnp.maximum(0.0, energy), raw_poison),
+        jnp.minimum(jnp.maximum(0.0, energy_before_poison), raw_poison),
         0.0,
     )
-    energy = energy - actual_poison
+    killed_solely_by_poison = poison_reached_threshold & (~already_dying) & (actual_poison > 1e-6)
+    killed_overlap_poison = poison_reached_threshold & already_dying
+    energy = energy_before_poison - actual_poison
     heat_step = heat_step + jnp.sum(actual_poison)
 
     # Record pre-death interaction events before slot clearing
     bite_hits_step = jnp.sum(bite_hit.astype(jnp.int32))
     poison_dmg_step = jnp.sum(actual_poison)
-    poison_deaths_step = jnp.sum(killed_by_poison.astype(jnp.int32))
+    poison_deaths_step = jnp.sum(killed_solely_by_poison.astype(jnp.int32))
+    poison_deaths_overlap_step = jnp.sum(killed_overlap_poison.astype(jnp.int32))
+    poison_threshold_hits_step = jnp.sum(poison_reached_threshold.astype(jnp.int32))
 
     # Strict internal energy cap with exact overflow heat dissipation
     e_cap = max_internal_energy(size, params)
@@ -559,7 +578,7 @@ def step_world(
     heat_step = heat_step + jnp.sum(overflow)
 
     # 6. Death & Corpse Recycling (exact algebraic energy closure)
-    dying = state.alive & (killed_by_bite | killed_by_poison | starved_by_cost | (energy <= 0.0))
+    dying = state.alive & (killed_by_bite | killed_solely_by_poison | starved_by_cost | (energy <= 0.0))
     alive_after_death = state.alive & (~dying)
 
     dead_pool = energy + (structural_energy(size, params) - eaten_struct)
@@ -835,6 +854,10 @@ def step_world(
         min_corpse_heat=min_corpse_heat_step,
         min_graze_flow=graze_flow,
         max_abs_step_residual=jnp.abs(energy_residual),
+        poison_deaths_overlap=poison_deaths_overlap_step,
+        poison_threshold_hits=poison_threshold_hits_step,
+        predator_assim_flow=predator_assim_step,
+        predator_on_grazer_assim=predator_on_grazer_assim_step,
     )
     return next_state, stats
 

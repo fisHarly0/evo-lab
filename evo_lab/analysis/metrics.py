@@ -1,10 +1,11 @@
 """Ecological metrics, bimodal speciation tests, and MODES-inspired phylogeny stats."""
 
 from typing import Any
+import jax.numpy as jnp
 import numpy as np
 
 from evo_lab.sim.config import SimParams
-from evo_lab.sim.state import StepStats, WorldState, structural_energy
+from evo_lab.sim.state import StepStats, WorldState, effective_sensor_gates, structural_energy
 
 
 def compute_bimodality(values: np.ndarray) -> tuple[float, float]:
@@ -182,11 +183,11 @@ def compute_metrics(
             if hasattr(state, "sensor_gates")
             else np.ones((pop, 4), dtype=np.float32)
         )
-        dz = float(np.clip(float(getattr(params, "sensor_gate_deadzone", 0.0)), 0.0, 0.95))
-        if int(getattr(params, "evolve_sensor_gates", 0)) == 1 and dz > 0.0:
-            eff_gates = np.where(gates_alive <= dz, 0.0, (gates_alive - dz) / max(1e-6, 1.0 - dz))
-        else:
-            eff_gates = gates_alive
+        raw_gate_vis_mean = float(np.mean(gates_alive[:, 3]))
+        eff_gates = np.asarray(
+            effective_sensor_gates(jnp.asarray(gates_alive, dtype=jnp.float32), params),
+            dtype=np.float32,
+        )
         gate_ortho_mean = float(np.mean(eff_gates[:, 0]))
         gate_grad_mean = float(np.mean(eff_gates[:, 1]))
         gate_chem_mean = float(np.mean(eff_gates[:, 2]))
@@ -268,6 +269,7 @@ def compute_metrics(
         gate_grad_mean = -1.0
         gate_chem_mean = -1.0
         gate_vis_mean = -1.0
+        raw_gate_vis_mean = -1.0
         grz_gate_ortho = -1.0
         grz_gate_vis = -1.0
         prd_gate_ortho = -1.0
@@ -297,17 +299,37 @@ def compute_metrics(
     graze_flow = float(np.sum(np.asarray(chunk_stats.graze_flow)))
     predation_flow = float(np.sum(np.asarray(chunk_stats.predation_flow)))
     predation_ratio = predation_flow / (graze_flow + predation_flow + 1e-8)
+    has_pred_assim = hasattr(chunk_stats, "predator_assim_flow")
+    predator_assim_flow = (
+        float(np.sum(np.asarray(chunk_stats.predator_assim_flow))) if has_pred_assim else predation_flow
+    )
+    predator_on_grazer_assim = (
+        float(np.sum(np.asarray(chunk_stats.predator_on_grazer_assim)))
+        if hasattr(chunk_stats, "predator_on_grazer_assim")
+        else 0.0
+    )
+    predator_assim_ratio = predator_assim_flow / (graze_flow + predator_assim_flow + 1e-8)
     trophic_bimodal_strict = bool(
         pop > 0
         and frac_grazer >= 0.10
         and frac_predator >= 0.10
         and frac_intermediate <= 0.15
-        and predation_ratio >= 0.05
+        and (predator_assim_ratio >= 0.05 if has_pred_assim else predation_ratio >= 0.05)
     )
 
     bite_hits = int(np.sum(np.asarray(chunk_stats.bite_hits))) if hasattr(chunk_stats, "bite_hits") else 0
     poison_dmg = float(np.sum(np.asarray(chunk_stats.poison_dmg))) if hasattr(chunk_stats, "poison_dmg") else 0.0
     poison_deaths = int(np.sum(np.asarray(chunk_stats.poison_deaths))) if hasattr(chunk_stats, "poison_deaths") else 0
+    poison_deaths_overlap = (
+        int(np.sum(np.asarray(chunk_stats.poison_deaths_overlap)))
+        if hasattr(chunk_stats, "poison_deaths_overlap")
+        else 0
+    )
+    poison_threshold_hits = (
+        int(np.sum(np.asarray(chunk_stats.poison_threshold_hits)))
+        if hasattr(chunk_stats, "poison_threshold_hits")
+        else poison_deaths
+    )
     repro_contention_steps = (
         int(np.sum(np.asarray(chunk_stats.repro_contention)))
         if hasattr(chunk_stats, "repro_contention")
@@ -362,6 +384,7 @@ def compute_metrics(
         "gate_grad_mean": gate_grad_mean,
         "gate_chem_mean": gate_chem_mean,
         "gate_vis_mean": gate_vis_mean,
+        "raw_gate_vis_mean": raw_gate_vis_mean,
         "grz_gate_ortho": grz_gate_ortho,
         "grz_gate_vis": grz_gate_vis,
         "prd_gate_ortho": prd_gate_ortho,
@@ -379,11 +402,16 @@ def compute_metrics(
         "graze_flow": graze_flow,
         "predation_flow": predation_flow,
         "predation_ratio": predation_ratio,
+        "predator_assim_flow": predator_assim_flow,
+        "predator_on_grazer_assim": predator_on_grazer_assim,
+        "predator_assim_ratio": predator_assim_ratio,
         "births": int(np.sum(np.asarray(chunk_stats.births))),
         "deaths": int(np.sum(np.asarray(chunk_stats.deaths))),
         "bite_hits": bite_hits,
         "poison_dmg": poison_dmg,
         "poison_deaths": poison_deaths,
+        "poison_deaths_overlap": poison_deaths_overlap,
+        "poison_threshold_hits": poison_threshold_hits,
         "repro_contention_steps": repro_contention_steps,
         "min_cell_r": min_cell_r,
         "min_corpse_heat": min_corpse_heat,

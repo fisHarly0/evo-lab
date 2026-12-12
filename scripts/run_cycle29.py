@@ -1,4 +1,4 @@
-"""Cycle 29 experiment runner [ARC B FROZEN / P0-HARDENED PENDING DIRECTION-1 COMPLETION]."""
+"""Cycle 29 experiment runner [ARC B FROZEN / P0.1-HARDENED PENDING DIRECTION-1 COMPLETION]."""
 
 from __future__ import annotations
 
@@ -22,10 +22,11 @@ from evo_lab.analysis.diagnostics import (
 )
 from evo_lab.analysis.experiment_utils import (
     check_physical_invariants,
+    get_code_digest,
     get_git_sha,
-    load_verified_checkpoint,
+    load_verified_checkpoint_bundle,
     make_run_fingerprint,
-    save_checkpoint_with_meta,
+    save_checkpoint_bundle,
 )
 from evo_lab.analysis.metrics import (
     _circular_dist_01,
@@ -44,12 +45,7 @@ def predator_aposematism_probe(
     seed: int = 0,
     max_preds: int = 128,
 ) -> dict[str, Any]:
-    """Probe predator bite/thrust/turn at d=4.0, rel_sz=-0.25 for toxic vs palatable hue.
-
-    Strictly separates genuine empirical toxic-vs-palatable hue comparisons
-    (`empirical_aposematism_valid=True`) from synthetic hue sensitivity probes when
-    empirical toxic/palatable subgroups are absent (`empirical_aposematism_valid=False`).
-    """
+    """Probe predator bite/thrust/turn at d=4.0, rel_sz=-0.25 for toxic vs palatable hue."""
     import jax.numpy as jnp
 
     alive = np.asarray(state.alive, dtype=bool)
@@ -139,6 +135,117 @@ def predator_aposematism_probe(
     }
 
 
+def _run_or_load_tox_seed(
+    cname: str,
+    cparams: SimParams,
+    shape: WorldShape,
+    seed: int,
+    init_pop: int,
+    ticks: int,
+    chunk: int,
+    protocol: str,
+    git_sha: str,
+    code_digest: str,
+    out_dir: Path,
+    max_preds: int,
+) -> tuple[WorldState, dict[str, Any]]:
+    fp, meta = make_run_fingerprint(
+        cname, cparams, shape, seed, init_pop, ticks, protocol, git_sha=git_sha, code_digest=code_digest
+    )
+    cdir = out_dir / f"{cname}_s{seed}_{fp}"
+    if (cdir / "COMPLETE").is_file():
+        return load_verified_checkpoint_bundle(cdir, shape, cparams, fp, expected_ticks=ticks)
+
+    st = init_world(shape, cparams, seed=seed, init_pop=init_pop)
+    init_e = float(st.initial_total_energy)
+    seed_rr = 0.0
+    seed_step_rel_rr = 0.0
+    min_r = float("inf")
+    min_ch = float("inf")
+    min_gf = float("inf")
+    total_bites = 0
+    total_pdmg = 0.0
+    total_pdeaths = 0
+    total_pdeaths_ov = 0
+    total_phits = 0
+    seed_inv_ok = True
+    done = 0
+    while done < ticks:
+        step_n = min(chunk, ticks - done)
+        st, chunk_stats = run_chunk(st, cparams, shape, step_n)
+        m = compute_metrics(st, chunk_stats, cparams, shape.world_size)
+        inv = check_physical_invariants(chunk_stats, m["rel_energy_residual"], init_total_energy=init_e)
+        seed_rr = max(seed_rr, inv["abs_rel_residual"])
+        seed_step_rel_rr = max(seed_step_rel_rr, inv["max_abs_step_rel_residual"])
+        min_r = min(min_r, inv["min_cell_r"])
+        min_ch = min(min_ch, inv["min_corpse_heat"])
+        min_gf = min(min_gf, inv["min_graze_flow"])
+        total_bites += inv["bite_hits"]
+        total_pdmg += inv["poison_dmg"]
+        total_pdeaths += inv["poison_deaths"]
+        total_pdeaths_ov += inv["poison_deaths_overlap"]
+        total_phits += inv["poison_threshold_hits"]
+        seed_inv_ok = seed_inv_ok and inv["ok"]
+        done += step_n
+
+    alive = np.asarray(st.alive, dtype=bool)
+    body = np.asarray(st.body_genes, dtype=np.float32)
+    neutral = np.asarray(st.neutral_tag, dtype=np.float32)
+    tox = np.asarray(st.toxin_gene, dtype=np.float32)
+    grz = alive & (body[:, 1] < 0.25)
+    prd = alive & (body[:, 1] > 0.65)
+    n_grz = int(np.sum(grz))
+    n_prd = int(np.sum(prd))
+
+    tox_g = tox[grz]
+    frac_pal = float(np.mean(tox_g < 0.2)) if n_grz > 0 else None
+    frac_tox = float(np.mean(tox_g > 0.5)) if n_grz > 0 else None
+
+    tox_sub = grz & (tox > 0.5)
+    pal_sub = grz & (tox < 0.2)
+    if int(np.sum(tox_sub)) >= 4 and int(np.sum(pal_sub)) >= 4:
+        d_hue_tp = float(
+            _circular_dist_01(_circular_mean_01(body[tox_sub, 3]), _circular_mean_01(body[pal_sub, 3]))
+        )
+        d_neu_tp = float(
+            _circular_dist_01(_circular_mean_01(neutral[tox_sub]), _circular_mean_01(neutral[pal_sub]))
+        )
+    else:
+        d_hue_tp = None
+        d_neu_tp = None
+
+    probe = predator_aposematism_probe(st, cparams, shape, seed=seed, max_preds=max_preds)
+    seed_row = {
+        "seed": seed,
+        "fingerprint": fp,
+        "invariants_ok": seed_inv_ok,
+        "max_rr": seed_rr,
+        "max_step_rel_rr": seed_step_rel_rr,
+        "min_cell_r": min_r,
+        "min_corpse_heat": min_ch,
+        "min_graze_flow": min_gf,
+        "bite_hits_total": total_bites,
+        "poison_dmg_total": total_pdmg,
+        "poison_deaths_total": total_pdeaths,
+        "poison_deaths_overlap_total": total_pdeaths_ov,
+        "poison_threshold_hits_total": total_phits,
+        "pop": int(m["pop"]),
+        "n_grz": n_grz,
+        "n_prd": n_prd,
+        "grz_toxin_mean": float(m["grz_toxin_mean"]) if n_grz > 0 else None,
+        "grz_toxin_std": float(m["grz_toxin_std"]) if n_grz > 0 else None,
+        "frac_palatable": frac_pal,
+        "frac_toxic": frac_tox,
+        "hue_toxin_corr": float(m["hue_toxin_corr"]) if n_grz >= 4 else None,
+        "neu_toxin_corr": float(m["neu_toxin_corr"]) if n_grz >= 4 else None,
+        "d_hue_tox_pal": d_hue_tp,
+        "d_neu_tox_pal": d_neu_tp,
+        "pred_probe": probe,
+    }
+    save_checkpoint_bundle(st, cdir, meta, seed_row, seed_inv_ok)
+    return st, seed_row
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run Cycle 29 chemical defense / toxin calibration pilot.")
     parser.add_argument("--out-dir", type=Path, default=Path("/content/c29_ckpt"))
@@ -148,6 +255,7 @@ def main() -> None:
 
     protocol = "cycle29_quick" if args.quick else "cycle29_full"
     git_sha = get_git_sha(ROOT)
+    code_digest = get_code_digest(ROOT, extra_paths=[Path(__file__)])
 
     if args.quick:
         shape = WorldShape(max_agents=32, grid_size=16, world_size=128.0)
@@ -187,99 +295,12 @@ def main() -> None:
     for cname, cparams in conds:
         s_rows = []
         for s in seeds:
-            fp, meta = make_run_fingerprint(cname, cparams, shape, s, init_pop, ticks, protocol, git_sha=git_sha)
-            cdir = args.out_dir / f"{cname}_s{s}_{fp}"
-            ckpt = cdir / "checkpoint_final.npz"
-            seed_rr = 0.0
-            min_r = float("inf")
-            min_ch = float("inf")
-            min_gf = float("inf")
-            total_bites = 0
-            total_pdmg = 0.0
-            total_pdeaths = 0
-            if ckpt.exists():
-                st = load_verified_checkpoint(cdir, shape, cparams, fp)
-                _, chunk_stats = run_chunk(st, cparams, shape, 1)
-                m = compute_metrics(st, chunk_stats, cparams, shape.world_size)
-                inv = check_physical_invariants(chunk_stats, m["rel_energy_residual"])
-                seed_rr = inv["abs_rel_residual"]
-                min_r = inv["min_cell_r"]
-                min_ch = inv["min_corpse_heat"]
-                min_gf = inv["min_graze_flow"]
-                total_bites = inv["bite_hits"]
-                total_pdmg = inv["poison_dmg"]
-                total_pdeaths = inv["poison_deaths"]
-                all_invariants_ok = all_invariants_ok and inv["ok"]
-            else:
-                st = init_world(shape, cparams, seed=s, init_pop=init_pop)
-                for _ in range(ticks // chunk):
-                    st, chunk_stats = run_chunk(st, cparams, shape, chunk)
-                    m = compute_metrics(st, chunk_stats, cparams, shape.world_size)
-                    inv = check_physical_invariants(chunk_stats, m["rel_energy_residual"])
-                    seed_rr = max(seed_rr, inv["abs_rel_residual"])
-                    min_r = min(min_r, inv["min_cell_r"])
-                    min_ch = min(min_ch, inv["min_corpse_heat"])
-                    min_gf = min(min_gf, inv["min_graze_flow"])
-                    total_bites += inv["bite_hits"]
-                    total_pdmg += inv["poison_dmg"]
-                    total_pdeaths += inv["poison_deaths"]
-                    all_invariants_ok = all_invariants_ok and inv["ok"]
-                save_checkpoint_with_meta(st, cdir, meta)
-
-            max_rr_all = max(max_rr_all, seed_rr)
-
-            alive = np.asarray(st.alive, dtype=bool)
-            body = np.asarray(st.body_genes, dtype=np.float32)
-            neutral = np.asarray(st.neutral_tag, dtype=np.float32)
-            tox = np.asarray(st.toxin_gene, dtype=np.float32)
-            grz = alive & (body[:, 1] < 0.25)
-            prd = alive & (body[:, 1] > 0.65)
-            n_grz = int(np.sum(grz))
-            n_prd = int(np.sum(prd))
-
-            tox_g = tox[grz]
-            frac_pal = float(np.mean(tox_g < 0.2)) if n_grz > 0 else None
-            frac_tox = float(np.mean(tox_g > 0.5)) if n_grz > 0 else None
-
-            tox_sub = grz & (tox > 0.5)
-            pal_sub = grz & (tox < 0.2)
-            if int(np.sum(tox_sub)) >= 4 and int(np.sum(pal_sub)) >= 4:
-                d_hue_tp = float(
-                    _circular_dist_01(_circular_mean_01(body[tox_sub, 3]), _circular_mean_01(body[pal_sub, 3]))
-                )
-                d_neu_tp = float(
-                    _circular_dist_01(_circular_mean_01(neutral[tox_sub]), _circular_mean_01(neutral[pal_sub]))
-                )
-            else:
-                d_hue_tp = None
-                d_neu_tp = None
-
-            probe = predator_aposematism_probe(st, cparams, shape, seed=s, max_preds=max_preds)
-            s_rows.append(
-                {
-                    "seed": s,
-                    "fingerprint": fp,
-                    "max_rr": seed_rr,
-                    "min_cell_r": min_r,
-                    "min_corpse_heat": min_ch,
-                    "min_graze_flow": min_gf,
-                    "bite_hits_total": total_bites,
-                    "poison_dmg_total": total_pdmg,
-                    "poison_deaths_total": total_pdeaths,
-                    "pop": int(m["pop"]),
-                    "n_grz": n_grz,
-                    "n_prd": n_prd,
-                    "grz_toxin_mean": float(m["grz_toxin_mean"]) if n_grz > 0 else None,
-                    "grz_toxin_std": float(m["grz_toxin_std"]) if n_grz > 0 else None,
-                    "frac_palatable": frac_pal,
-                    "frac_toxic": frac_tox,
-                    "hue_toxin_corr": float(m["hue_toxin_corr"]) if n_grz >= 4 else None,
-                    "neu_toxin_corr": float(m["neu_toxin_corr"]) if n_grz >= 4 else None,
-                    "d_hue_tox_pal": d_hue_tp,
-                    "d_neu_tox_pal": d_neu_tp,
-                    "pred_probe": probe,
-                }
+            _, seed_row = _run_or_load_tox_seed(
+                cname, cparams, shape, s, init_pop, ticks, chunk, protocol, git_sha, code_digest, args.out_dir, max_preds
             )
+            max_rr_all = max(max_rr_all, float(seed_row["max_rr"]))
+            all_invariants_ok = all_invariants_ok and bool(seed_row["invariants_ok"])
+            s_rows.append(seed_row)
 
         def _mean_non_null(key: str) -> float | None:
             vals = [r[key] for r in s_rows if r[key] is not None]
@@ -303,6 +324,7 @@ def main() -> None:
     out = {
         "protocol": protocol,
         "git_sha": git_sha,
+        "code_digest": code_digest,
         "devices": [str(d) for d in jax.devices()],
         "invariants_ok": all_invariants_ok,
         "max_abs_rel_res": max_rr_all,

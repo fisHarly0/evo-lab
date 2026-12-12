@@ -62,6 +62,10 @@ class StepStats(NamedTuple):
     min_corpse_heat: jnp.ndarray
     min_graze_flow: jnp.ndarray
     max_abs_step_residual: jnp.ndarray
+    poison_deaths_overlap: jnp.ndarray
+    poison_threshold_hits: jnp.ndarray
+    predator_assim_flow: jnp.ndarray
+    predator_on_grazer_assim: jnp.ndarray
 
 
 def structural_energy(size: jnp.ndarray, params: SimParams) -> jnp.ndarray:

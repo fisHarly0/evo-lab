@@ -1,4 +1,4 @@
-"""Cycle 28 experiment runner [P0-HARDENED INFRASTRUCTURE — PENDING CYCLE 28A DIRECTION-1 REDESIGN]."""
+"""Cycle 28 experiment runner [P0.1-HARDENED INFRASTRUCTURE — PENDING CYCLE 28A DIRECTION-1 REDESIGN]."""
 
 from __future__ import annotations
 
@@ -21,11 +21,12 @@ from evo_lab.analysis.experiment_utils import (
     build_shuffled_mixed_state,
     check_physical_invariants,
     classify_duel_outcome,
+    get_code_digest,
     get_git_sha,
-    load_verified_checkpoint,
+    load_verified_checkpoint_bundle,
     make_run_fingerprint,
     sample_trophic_pool,
-    save_checkpoint_with_meta,
+    save_checkpoint_bundle,
 )
 from evo_lab.analysis.metrics import compute_metrics
 from evo_lab.sim.config import SimParams, WorldShape, make_preset
@@ -61,8 +62,9 @@ def _run_pair_duel(
             "expanded_over_init": None,
             "pool_a": samp_a["pool_size"],
             "pool_b": samp_b["pool_size"],
-            "abs_rr": 0.0,
-            "invariants_ok": True,
+            "abs_rr": None,
+            "step_rel_rr": None,
+            "invariants_ok": None,
         }
 
     st = build_shuffled_mixed_state(
@@ -84,9 +86,10 @@ def _run_pair_duel(
         shape=shape,
         seed=seed,
     )
+    init_e = float(st.initial_total_energy)
     st_end, chunk_stats = run_chunk(st, params, shape, ticks)
     m = compute_metrics(st_end, chunk_stats, params, shape.world_size)
-    inv = check_physical_invariants(chunk_stats, m["rel_energy_residual"])
+    inv = check_physical_invariants(chunk_stats, m["rel_energy_residual"], init_total_energy=init_e)
 
     alive_end = np.asarray(st_end.alive, dtype=bool)
     clades_end = np.asarray(st_end.clade_id, dtype=np.int32)
@@ -106,6 +109,7 @@ def _run_pair_duel(
         "pool_b": samp_b["pool_size"],
         "uniq_b": samp_b["unique_founders"],
         "abs_rr": inv["abs_rel_residual"],
+        "step_rel_rr": inv["max_abs_step_rel_residual"],
         "min_cell_r": inv["min_cell_r"],
         "min_corpse_heat": inv["min_corpse_heat"],
         "min_graze_flow": inv["min_graze_flow"],
@@ -132,6 +136,7 @@ def _summarize_duels(all_reps: list[dict[str, Any]]) -> dict[str, Any]:
         "n_tie": n_tie,
         "n_expanded": n_exp,
         "pooled_shA": float(np.mean([r["shA"] for r in eval_reps])) if eval_reps else None,
+        "wins_over_evaluable": f"{n_win_a}/{len(eval_reps)}" if eval_reps else None,
         "win_rate_over_total": f"{n_win_a}/{len(all_reps)}",
         "exp_rate_over_total": f"{n_exp}/{len(all_reps)}",
     }
@@ -146,6 +151,7 @@ def main() -> None:
 
     protocol = "cycle28_quick" if args.quick else "cycle28_full"
     git_sha = get_git_sha(ROOT)
+    code_digest = get_code_digest(ROOT, extra_paths=[Path(__file__)])
 
     if args.quick:
         shape = WorldShape(max_agents=32, grid_size=16, world_size=128.0)
@@ -209,46 +215,46 @@ def main() -> None:
     for cname, cparams, _ in conds:
         seed_rows = []
         for s in seeds:
-            fp, meta = make_run_fingerprint(cname, cparams, shape, s, init_pop, ticks, protocol, git_sha=git_sha)
+            fp, meta = make_run_fingerprint(
+                cname, cparams, shape, s, init_pop, ticks, protocol, git_sha=git_sha, code_digest=code_digest
+            )
             cdir = args.out_dir / f"{cname}_s{s}_{fp}"
-            ckpt = cdir / "checkpoint_final.npz"
-            seed_rr = 0.0
-            min_r = float("inf")
-            min_ch = float("inf")
-            min_gf = float("inf")
-            cont_steps = 0
-            if ckpt.exists():
-                st = load_verified_checkpoint(cdir, shape, cparams, fp)
-                _, st_stats = run_chunk(st, cparams, shape, 1)
-                m = compute_metrics(st, st_stats, cparams, shape.world_size)
-                inv = check_physical_invariants(st_stats, m["rel_energy_residual"])
-                seed_rr = inv["abs_rel_residual"]
-                min_r = inv["min_cell_r"]
-                min_ch = inv["min_corpse_heat"]
-                min_gf = inv["min_graze_flow"]
-                cont_steps = inv["repro_contention_steps"]
-                all_invariants_ok = all_invariants_ok and inv["ok"]
+            if (cdir / "COMPLETE").is_file():
+                st, seed_row = load_verified_checkpoint_bundle(cdir, shape, cparams, fp, expected_ticks=ticks)
+                max_rr_p1 = max(max_rr_p1, float(seed_row["max_rr"]))
+                all_invariants_ok = all_invariants_ok and bool(seed_row["invariants_ok"])
             else:
                 st = init_world(shape, cparams, seed=s, init_pop=init_pop)
-                for _ in range(ticks // chunk):
-                    st, chunk_stats = run_chunk(st, cparams, shape, chunk)
+                init_e = float(st.initial_total_energy)
+                seed_rr = 0.0
+                seed_step_rel_rr = 0.0
+                min_r = float("inf")
+                min_ch = float("inf")
+                min_gf = float("inf")
+                cont_steps = 0
+                seed_inv_ok = True
+                done = 0
+                while done < ticks:
+                    step_n = min(chunk, ticks - done)
+                    st, chunk_stats = run_chunk(st, cparams, shape, step_n)
                     m = compute_metrics(st, chunk_stats, cparams, shape.world_size)
-                    inv = check_physical_invariants(chunk_stats, m["rel_energy_residual"])
+                    inv = check_physical_invariants(
+                        chunk_stats, m["rel_energy_residual"], init_total_energy=init_e
+                    )
                     seed_rr = max(seed_rr, inv["abs_rel_residual"])
+                    seed_step_rel_rr = max(seed_step_rel_rr, inv["max_abs_step_rel_residual"])
                     min_r = min(min_r, inv["min_cell_r"])
                     min_ch = min(min_ch, inv["min_corpse_heat"])
                     min_gf = min(min_gf, inv["min_graze_flow"])
                     cont_steps += inv["repro_contention_steps"]
-                    all_invariants_ok = all_invariants_ok and inv["ok"]
-                save_checkpoint_with_meta(st, cdir, meta)
-
-            max_rr_p1 = max(max_rr_p1, seed_rr)
-            states[(cname, s)] = st
-            seed_rows.append(
-                {
+                    seed_inv_ok = seed_inv_ok and inv["ok"]
+                    done += step_n
+                seed_row = {
                     "seed": s,
                     "fingerprint": fp,
+                    "invariants_ok": seed_inv_ok,
                     "max_rr": seed_rr,
+                    "max_step_rel_rr": seed_step_rel_rr,
                     "min_cell_r": min_r,
                     "min_corpse_heat": min_ch,
                     "min_graze_flow": min_gf,
@@ -260,13 +266,19 @@ def main() -> None:
                     "g_grad": float(m["gate_grad_mean"]),
                     "g_chem": float(m["gate_chem_mean"]),
                     "g_vis": float(m["gate_vis_mean"]),
+                    "raw_g_vis": float(m["raw_gate_vis_mean"]),
                     "visible_g_vis": float(m["visible_gate_vis_mean"]),
                     "f_ortho_sil": float(m["frac_ortho_silent"]),
                     "f_chem_sil": float(m["frac_chem_silent"]),
                     "f_vis_sil": float(m["frac_vis_silent"]),
                     "mean_age": float(m["mean_age"]),
                 }
-            )
+                save_checkpoint_bundle(st, cdir, meta, seed_row, seed_inv_ok)
+                max_rr_p1 = max(max_rr_p1, seed_rr)
+                all_invariants_ok = all_invariants_ok and seed_inv_ok
+
+            states[(cname, s)] = st
+            seed_rows.append(seed_row)
         part1.append({"cond": cname, "seeds": seed_rows})
 
     duel_base = pb._replace(
@@ -288,7 +300,7 @@ def main() -> None:
     ]
 
     part2: list[dict[str, Any]] = []
-    max_rr_p2 = 0.0
+    rr_p2_list: list[float] = []
     for ca, cb, sc_mode, sc_val in duel_specs:
         dp = duel_base._replace(sense_cost_coeff=sc_val)
         _, ov_a = cond_map[ca]
@@ -310,8 +322,10 @@ def main() -> None:
                     gate_override_a=ov_a,
                     gate_override_b=ov_b,
                 )
-                max_rr_p2 = max(max_rr_p2, res["abs_rr"])
-                all_invariants_ok = all_invariants_ok and res["invariants_ok"]
+                if res["abs_rr"] is not None:
+                    rr_p2_list.append(float(res["abs_rr"]))
+                if res["invariants_ok"] is not None:
+                    all_invariants_ok = all_invariants_ok and bool(res["invariants_ok"])
                 rep_entry = {"r": r, **res}
                 r_rows.append(rep_entry)
                 all_reps.append(rep_entry)
@@ -338,7 +352,7 @@ def main() -> None:
     ]
 
     part3: list[dict[str, Any]] = []
-    max_rr_p3 = 0.0
+    rr_p3_list: list[float] = []
     for inv_name, res_name, sc_mode, sc_val in ess_specs:
         dp = duel_base._replace(sense_cost_coeff=sc_val)
         _, ov_inv = cond_map[inv_name]
@@ -360,8 +374,10 @@ def main() -> None:
                     gate_override_a=ov_inv,
                     gate_override_b=ov_res,
                 )
-                max_rr_p3 = max(max_rr_p3, res["abs_rr"])
-                all_invariants_ok = all_invariants_ok and res["invariants_ok"]
+                if res["abs_rr"] is not None:
+                    rr_p3_list.append(float(res["abs_rr"]))
+                if res["invariants_ok"] is not None:
+                    all_invariants_ok = all_invariants_ok and bool(res["invariants_ok"])
                 rep_entry = {"r": r, **res}
                 r_rows.append(rep_entry)
                 all_reps.append(rep_entry)
@@ -433,12 +449,16 @@ def main() -> None:
             paired_p[k] = pval
         part4["paired_ttest_p"] = paired_p
 
+    max_rr_p2 = max(rr_p2_list) if rr_p2_list else None
+    max_rr_p3 = max(rr_p3_list) if rr_p3_list else None
+    all_rr = [max_rr_p1, *rr_p2_list, *rr_p3_list]
     out = {
         "protocol": protocol,
         "git_sha": git_sha,
+        "code_digest": code_digest,
         "devices": [str(d) for d in jax.devices()],
         "invariants_ok": all_invariants_ok,
-        "max_abs_rel_res": max(max_rr_p1, max_rr_p2, max_rr_p3),
+        "max_abs_rel_res": max(all_rr),
         "part1_max_rr": max_rr_p1,
         "part2_max_rr": max_rr_p2,
         "part3_max_rr": max_rr_p3,

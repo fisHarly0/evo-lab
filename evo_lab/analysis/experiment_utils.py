@@ -1,4 +1,4 @@
-"""Shared experiment fingerprinting, strict trophic sampling, fair mixing, and invariant checks."""
+"""Shared experiment fingerprinting, tamper-proof bundle cache, strict sampling, and invariant checks."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from evo_lab.sim.world import compute_total_energy, init_world
 
 
 def get_git_sha(repo_root: Path | None = None) -> str:
-    """Return short HEAD SHA or 'unknown' when git metadata is unavailable."""
+    """Return short HEAD SHA or 'no_git' when git metadata is unavailable."""
     cwd = repo_root or Path(__file__).resolve().parents[2]
     try:
         out = subprocess.check_output(
@@ -28,9 +28,50 @@ def get_git_sha(repo_root: Path | None = None) -> str:
             stderr=subprocess.DEVNULL,
             text=True,
         )
-        return out.strip() or "unknown"
+        return out.strip() or "no_git"
     except Exception:
-        return "unknown"
+        return "no_git"
+
+
+def get_code_digest(
+    repo_root: Path | None = None,
+    extra_paths: list[Path] | None = None,
+) -> str:
+    """Compute content SHA-256[:16] across evo_lab source files and optional scripts."""
+    root = repo_root or Path(__file__).resolve().parents[2]
+    h = hashlib.sha256()
+    pkg_dir = root / "evo_lab"
+    files = sorted(p for p in pkg_dir.rglob("*.py") if p.is_file())
+    if extra_paths:
+        for ep in sorted(Path(x).resolve() for x in extra_paths):
+            if ep.is_file() and ep not in files:
+                files.append(ep)
+    for p in files:
+        try:
+            rel = p.resolve().relative_to(root.resolve()).as_posix()
+        except ValueError:
+            rel = p.name
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update(p.read_bytes())
+        h.update(b"\0")
+    return h.hexdigest()[:16]
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _canonical_shape(shape: WorldShape) -> dict[str, int | float]:
+    return {k: int(v) if isinstance(v, int) else float(v) for k, v in shape._asdict().items()}
+
+
+def _canonical_params(params: SimParams) -> dict[str, int | float]:
+    return {k: int(v) if isinstance(v, int) else float(v) for k, v in params._asdict().items()}
 
 
 def make_run_fingerprint(
@@ -42,28 +83,29 @@ def make_run_fingerprint(
     ticks: int,
     protocol: str,
     git_sha: str | None = None,
+    code_digest: str | None = None,
+    extra_paths: list[Path] | None = None,
 ) -> tuple[str, dict[str, Any]]:
-    """Compute canonical SHA-256 fingerprint binding condition, params, shape, seed, and protocol."""
+    """Compute canonical SHA-256 fingerprint binding condition, code_digest, params, shape, seed, and protocol."""
     sha = git_sha if git_sha is not None else get_git_sha()
-    meta: dict[str, Any] = {
+    digest = code_digest if code_digest is not None else get_code_digest(extra_paths=extra_paths)
+    core: dict[str, Any] = {
         "cond": cond,
         "protocol": protocol,
-        "git_sha": sha,
+        "code_digest": digest,
         "seed": int(seed),
         "init_pop": int(init_pop),
         "ticks": int(ticks),
-        "shape": {k: int(v) if isinstance(v, int) else float(v) for k, v in shape._asdict().items()},
-        "params": {k: int(v) if isinstance(v, int) else float(v) for k, v in params._asdict().items()},
+        "shape": _canonical_shape(shape),
+        "params": _canonical_params(params),
     }
-    blob = json.dumps(meta, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    blob = json.dumps(core, sort_keys=True, separators=(",", ":")).encode("utf-8")
     fp = hashlib.sha256(blob).hexdigest()[:16]
-    meta["fingerprint"] = fp
+    meta = {**core, "git_sha": sha, "fingerprint": fp}
     return fp, meta
 
 
-def save_checkpoint_with_meta(state: WorldState, out_dir: Path, meta: dict[str, Any]) -> None:
-    """Save full WorldState (including RNG key) alongside canonical metadata JSON."""
-    out_dir.mkdir(parents=True, exist_ok=True)
+def _write_ckpt_npz(state: WorldState, ckpt_path: Path) -> str:
     rng_arr = (
         jax.random.key_data(state.rng_key)
         if hasattr(jax.random, "key_data") and not jnp.issubdtype(state.rng_key.dtype, jnp.integer)
@@ -98,17 +140,57 @@ def save_checkpoint_with_meta(state: WorldState, out_dir: Path, meta: dict[str, 
         "initial_total_energy": np.asarray(state.initial_total_energy),
         "rng_key": np.asarray(rng_arr),
     }
-    np.savez_compressed(out_dir / "checkpoint_final.npz", **payload)
-    (out_dir / "meta.json").write_text(json.dumps(meta, sort_keys=True, indent=2), encoding="utf-8")
+    np.savez_compressed(ckpt_path, **payload)
+    return _sha256_file(ckpt_path)
 
 
-def load_verified_checkpoint(
+def save_checkpoint_with_meta(state: WorldState, out_dir: Path, meta: dict[str, Any]) -> None:
+    """Save WorldState alongside canonical metadata JSON including tick and payload digest."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ckpt_path = out_dir / "checkpoint_final.npz"
+    ckpt_sha = _write_ckpt_npz(state, ckpt_path)
+    meta_out = {**meta, "actual_tick": int(state.tick), "ckpt_sha256": ckpt_sha}
+    (out_dir / "meta.json").write_text(json.dumps(meta_out, sort_keys=True, indent=2), encoding="utf-8")
+
+
+def save_checkpoint_bundle(
+    state: WorldState,
+    out_dir: Path,
+    meta: dict[str, Any],
+    run_summary: dict[str, Any],
+    invariants_ok: bool,
+) -> None:
+    """Atomically persist final state, exact run summary, hashes, and COMPLETE marker iff valid."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    complete_marker = out_dir / "COMPLETE"
+    if complete_marker.exists():
+        complete_marker.unlink()
+
+    ckpt_path = out_dir / "checkpoint_final.npz"
+    summary_path = out_dir / "run_summary.json"
+    ckpt_sha = _write_ckpt_npz(state, ckpt_path)
+    summary_path.write_text(json.dumps(run_summary, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+    summary_sha = _sha256_file(summary_path)
+
+    meta_out = {
+        **meta,
+        "actual_tick": int(state.tick),
+        "invariants_ok": bool(invariants_ok),
+        "ckpt_sha256": ckpt_sha,
+        "summary_sha256": summary_sha,
+    }
+    (out_dir / "meta.json").write_text(json.dumps(meta_out, sort_keys=True, indent=2), encoding="utf-8")
+    if invariants_ok:
+        complete_marker.write_text("ok\n", encoding="utf-8")
+
+
+def _verify_meta_and_ckpt(
     out_dir: Path,
     shape: WorldShape,
     params: SimParams,
     expected_fingerprint: str,
-) -> WorldState:
-    """Load checkpoint only after verifying canonical parameter/shape/protocol fingerprint."""
+    expected_ticks: int | None = None,
+) -> tuple[WorldState, dict[str, Any]]:
     meta_path = out_dir / "meta.json"
     ckpt_path = out_dir / "checkpoint_final.npz"
     if not meta_path.is_file() or not ckpt_path.is_file():
@@ -119,11 +201,53 @@ def load_verified_checkpoint(
             f"Checkpoint fingerprint mismatch in {out_dir}: "
             f"got {meta.get('fingerprint')!r}, expected {expected_fingerprint!r}"
         )
-    if meta.get("params") != {k: int(v) if isinstance(v, int) else float(v) for k, v in params._asdict().items()}:
+    if meta.get("params") != _canonical_params(params):
         raise ValueError(f"Checkpoint params mismatch in {out_dir}")
-    if meta.get("shape") != {k: int(v) if isinstance(v, int) else float(v) for k, v in shape._asdict().items()}:
+    if meta.get("shape") != _canonical_shape(shape):
         raise ValueError(f"Checkpoint shape mismatch in {out_dir}")
-    return load_checkpoint_as_state(ckpt_path, shape, params)
+    if "ckpt_sha256" in meta and _sha256_file(ckpt_path) != meta.get("ckpt_sha256"):
+        raise ValueError(f"Checkpoint payload SHA-256 mismatch in {out_dir}")
+
+    st = load_checkpoint_as_state(ckpt_path, shape, params)
+    target_ticks = int(expected_ticks) if expected_ticks is not None else int(meta["ticks"])
+    if int(st.tick) != target_ticks:
+        raise ValueError(
+            f"Checkpoint actual tick mismatch in {out_dir}: state.tick={int(st.tick)} != expected {target_ticks}"
+        )
+    return st, meta
+
+
+def load_verified_checkpoint(
+    out_dir: Path,
+    shape: WorldShape,
+    params: SimParams,
+    expected_fingerprint: str,
+    expected_ticks: int | None = None,
+) -> WorldState:
+    """Load checkpoint after verifying fingerprint, params, shape, SHA-256, and actual tick."""
+    st, _ = _verify_meta_and_ckpt(out_dir, shape, params, expected_fingerprint, expected_ticks=expected_ticks)
+    return st
+
+
+def load_verified_checkpoint_bundle(
+    out_dir: Path,
+    shape: WorldShape,
+    params: SimParams,
+    expected_fingerprint: str,
+    expected_ticks: int,
+) -> tuple[WorldState, dict[str, Any]]:
+    """Load complete verified bundle (state + exact historical summary) without extra stepping."""
+    complete_marker = out_dir / "COMPLETE"
+    summary_path = out_dir / "run_summary.json"
+    if not complete_marker.is_file() or not summary_path.is_file():
+        raise FileNotFoundError(f"Incomplete checkpoint bundle in {out_dir}")
+    st, meta = _verify_meta_and_ckpt(out_dir, shape, params, expected_fingerprint, expected_ticks=expected_ticks)
+    if meta.get("invariants_ok") is not True:
+        raise ValueError(f"Bundle marked invariants_ok=False in {out_dir}")
+    if _sha256_file(summary_path) != meta.get("summary_sha256"):
+        raise ValueError(f"Run summary SHA-256 mismatch in {out_dir}")
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    return st, summary
 
 
 def sample_trophic_pool(
@@ -205,12 +329,7 @@ def build_shuffled_mixed_state(
     shape: WorldShape,
     seed: int,
 ) -> WorldState:
-    """Assemble multi-cohort arena WorldState with uniformly shuffled initial slot indices.
-
-    Each cohort dict requires keys: 'clade_label' (int), 'state' (WorldState),
-    'indices' (1D array), and optional 'gate_override' (float|None) and
-    'weights_override' (np.ndarray|None).
-    """
+    """Assemble multi-cohort arena WorldState with uniformly shuffled initial slot indices."""
     n_max = shape.max_agents
     rng = np.random.default_rng(seed)
 
@@ -271,11 +390,11 @@ def build_shuffled_mixed_state(
     )
     st = st._replace(
         clade_id=jnp.asarray(clade_all, dtype=jnp.int32),
-        body_genes=jnp.asarray(body_all, dtype=jnp.float32),
-        neutral_tag=jnp.asarray(neu_all, dtype=jnp.float32),
-        sensor_gates=jnp.asarray(gates_all, dtype=jnp.float32),
+        body_genes=jnp.asarray(body_all, dtype=np.float32),
+        neutral_tag=jnp.asarray(neu_all, dtype=np.float32),
+        sensor_gates=jnp.asarray(gates_all, dtype=np.float32),
         toxin_gene=jnp.asarray(tox_all, dtype=jnp.float32),
-        brain_weights=jnp.asarray(w_all, dtype=jnp.float32),
+        brain_weights=jnp.asarray(w_all, dtype=np.float32),
         energy=jnp.asarray(e_init, dtype=np.float32),
         cum_solar_in=jnp.float32(0.0),
         cum_solar_comp=jnp.float32(0.0),
@@ -288,29 +407,63 @@ def build_shuffled_mixed_state(
 def check_physical_invariants(
     chunk_stats: StepStats,
     rel_residual: float,
+    init_total_energy: float | None = None,
     tol: float = 1e-4,
 ) -> dict[str, Any]:
-    """Validate unrounded conservation residual and component non-negativity."""
+    """Validate unrounded conservation residual, step-level relative peak, finiteness, and non-negativity."""
     abs_rr = abs(float(rel_residual))
     min_cell_r = float(np.min(np.asarray(chunk_stats.min_cell_r)))
     min_corpse_heat = float(np.min(np.asarray(chunk_stats.min_corpse_heat)))
     min_graze_flow = float(np.min(np.asarray(chunk_stats.min_graze_flow)))
     max_step_res = float(np.max(np.asarray(chunk_stats.max_abs_step_residual)))
+    step_rel = (
+        float(max_step_res / max(float(init_total_energy), 1e-6))
+        if init_total_energy is not None
+        else max_step_res
+    )
+    graze_flow = float(np.sum(np.asarray(chunk_stats.graze_flow)))
+    predation_flow = float(np.sum(np.asarray(chunk_stats.predation_flow)))
     repro_cont = int(np.sum(np.asarray(chunk_stats.repro_contention)))
     bite_hits = int(np.sum(np.asarray(chunk_stats.bite_hits)))
     poison_dmg = float(np.sum(np.asarray(chunk_stats.poison_dmg)))
     poison_deaths = int(np.sum(np.asarray(chunk_stats.poison_deaths)))
+    poison_deaths_overlap = (
+        int(np.sum(np.asarray(chunk_stats.poison_deaths_overlap)))
+        if hasattr(chunk_stats, "poison_deaths_overlap")
+        else 0
+    )
+    poison_threshold_hits = (
+        int(np.sum(np.asarray(chunk_stats.poison_threshold_hits)))
+        if hasattr(chunk_stats, "poison_threshold_hits")
+        else poison_deaths
+    )
+    predator_assim_flow = (
+        float(np.sum(np.asarray(chunk_stats.predator_assim_flow)))
+        if hasattr(chunk_stats, "predator_assim_flow")
+        else 0.0
+    )
+    predator_on_grazer_assim = (
+        float(np.sum(np.asarray(chunk_stats.predator_on_grazer_assim)))
+        if hasattr(chunk_stats, "predator_on_grazer_assim")
+        else 0.0
+    )
 
     finite_ok = bool(
         np.isfinite(abs_rr)
+        and np.isfinite(max_step_res)
+        and np.isfinite(step_rel)
         and np.isfinite(min_cell_r)
         and np.isfinite(min_corpse_heat)
         and np.isfinite(min_graze_flow)
-        and np.isfinite(max_step_res)
+        and np.isfinite(graze_flow)
+        and np.isfinite(predation_flow)
+        and np.isfinite(poison_dmg)
+        and np.isfinite(predator_assim_flow)
     )
     ok = bool(
         finite_ok
         and abs_rr < tol
+        and step_rel < tol
         and min_cell_r >= -1e-9
         and min_corpse_heat >= -1e-9
         and min_graze_flow >= -1e-9
@@ -320,6 +473,7 @@ def check_physical_invariants(
         "finite_ok": finite_ok,
         "abs_rel_residual": abs_rr,
         "max_abs_step_residual": max_step_res,
+        "max_abs_step_rel_residual": step_rel,
         "min_cell_r": min_cell_r,
         "min_corpse_heat": min_corpse_heat,
         "min_graze_flow": min_graze_flow,
@@ -327,4 +481,8 @@ def check_physical_invariants(
         "bite_hits": bite_hits,
         "poison_dmg": poison_dmg,
         "poison_deaths": poison_deaths,
+        "poison_deaths_overlap": poison_deaths_overlap,
+        "poison_threshold_hits": poison_threshold_hits,
+        "predator_assim_flow": predator_assim_flow,
+        "predator_on_grazer_assim": predator_on_grazer_assim,
     }

@@ -1427,3 +1427,11 @@ Cycle 24 在 `3` 粒种子 `[1601..1603]` 上看到 `mid_cost0005`（`init=0.5, 
    - 新增 `evo_lab/analysis/experiment_utils.py`，为实验脚本提供基于 `SHA-256` 参数/形状/协议指纹的防存档污染校验（`R2`）、严禁跨营养级回退抽样与双灭单列机制（`R1`）及非舍入分项守恒检查；
    - `scripts/run_cycle28.py`（已标记待改为 `Cycle 28A` 方向一机制实验）与暂缓冻结的 `scripts/run_cycle29.py` / `run_cycle30.py` 已接入全部 P0 防护；`scripts/pack_colab.py` 已纳入 `scripts/` 目录。
 5. **后续 GPU 研究路线裁决**：**全面暂缓 Arc B（Cycle 29–30）**，待 P0 复审通过后，后续算力优先投入 **方向一：Cycle 28A（输入尺度与有效突变负荷归因）→ Cycle 28B（内感反馈因果替代干预）→ Cycle 28C（独立种子确认）**，再重新评估是否解冻 Arc B。
+
+### 三、P0.1 独立复审补修闭环
+
+针对基于 `3aa607f` 的独立 P0 复审中发现的其余硬伤，在本地完成二次补修并继续保持 Colab T4 暂停直至复审通过：
+1. **防篡改捆绑缓存与真实源码摘要**：`evo_lab/analysis/experiment_utils.py` 新增内容指纹 `get_code_digest`（对 `evo_lab/` 与调用脚本全部源码求 `SHA-256`，不再受未提交修改或无 `.git` 元数据影响），并以 `save_checkpoint_bundle` / `load_verified_checkpoint_bundle` 将 `checkpoint_final.npz`、`run_summary.json`、`actual_tick == expected_ticks`、`invariants_ok` 与 `COMPLETE` 完成标记绑定；`run_cycle28/29/30.py` 命中缓存时直接读取历史完整 `run_summary`，彻底禁止额外试跑第 `T+1` 步污染历史通量。
+2. **统一门控生效函数的低增益防伪**：`evo_lab/analysis/metrics.py` 改为直接调用 `evo_lab.sim.state.effective_sensor_gates`，并单列基因原值 `raw_gate_vis_mean`，使 `evolve_sensor_gates=0, init_sensor_gate=0.2308` 时指标如实暴露内核增益仍为 `1.0`（待 28A 使用 `evolve_sensor_gates=1, mutation_std_gate=0.0, deadzone=0.0` 实施固定低增益）。
+3. **极端扣费精确浮点闭合、中毒因果归因与营养级真实同化流**：`evo_lab/sim/world.py` 对 `starved_by_cost` 分支精确赋值 `-struct_e` 消除极端扣费下 `-1.9e-6` 残余负尸热；区分仅由当步毒损致死（`poison_deaths`）与已因咬杀/耗竭垂死重叠触发阈值（`poison_deaths_overlap`、`poison_threshold_hits`）；新增 `predator_assim_flow` 与 `predator_on_grazer_assim`，令 `trophic_bimodal_strict` 排除无捕食者参与的食草互咬假阳性；`check_physical_invariants` 同步校验 `step_rel < tol` 与全分项有限性。
+4. **调度与缺测口径修正**：`evo_lab/run.py` 按 `metric_interval` 与 `frame_interval` 截断步长以确保非整除 `chunk_size` 不跨过任何计划输出点；`run_cycle28/30.py` 对 `not_evaluable` 对局如实置 `abs_rr=None, invariants_ok=None, wins_over_evaluable=None`，并将 `trophic_loss` 与 `clade_double_extinction` 单列。

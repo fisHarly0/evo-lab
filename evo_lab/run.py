@@ -43,6 +43,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--frame-interval", type=int, default=50)
     parser.add_argument("--out", type=str, default="runs/smoke")
     parser.add_argument("--resume-from", type=str, default=None, help="Resume evolution from checkpoint_final.npz with clean accounting.")
+    parser.add_argument("--resume-seed", type=int, default=None, help="Optional RNG seed override when resuming; default preserves checkpoint RNG stream.")
     parser.add_argument("--override", action="append", default=[], help="Override SimParams KEY=VAL.")
     parser.add_argument("--no-frames", action="store_true", help="Skip periodic frames.bin writes (faster sweeps).")
     parser.add_argument("--run-cic", action="store_true", help="Run causal pheromone intervention test at end.")
@@ -77,13 +78,17 @@ def main() -> None:
         raise ValueError("--chunk-size must be positive")
     if args.ticks <= 0:
         raise ValueError("--ticks must be positive")
+    if args.metric_interval <= 0:
+        raise ValueError("--metric-interval must be positive")
+    if not args.no_frames and args.frame_interval <= 0:
+        raise ValueError("--frame-interval must be positive when recording frames")
 
     shape = WorldShape(max_agents=args.max_agents)
     params = _apply_overrides(make_preset(args.experiment), args.override)
     init_pop = args.init_pop if args.init_pop is not None else min(128, max(16, args.max_agents // 4))
 
     if args.resume_from is not None:
-        state = load_checkpoint_for_resume(args.resume_from, shape, params)
+        state = load_checkpoint_for_resume(args.resume_from, shape, params, seed=args.resume_seed)
     else:
         state = init_world(shape, params, seed=args.seed, init_pop=init_pop)
     state_gen0 = state
@@ -105,7 +110,18 @@ def main() -> None:
     window_stats: list[StepStats] = []
 
     while ticks_done < args.ticks:
-        step_n = min(args.chunk_size, args.ticks - ticks_done)
+        next_metric = ((ticks_done // args.metric_interval) + 1) * args.metric_interval
+        next_frame = (
+            ((ticks_done // args.frame_interval) + 1) * args.frame_interval
+            if not args.no_frames
+            else args.ticks + 1
+        )
+        step_n = min(
+            args.chunk_size,
+            args.ticks - ticks_done,
+            next_metric - ticks_done,
+            next_frame - ticks_done,
+        )
         state, chunk_stats = run_chunk(state, params, shape, step_n)
         # Block on host sync for accurate timing
         _ = int(state.tick)
