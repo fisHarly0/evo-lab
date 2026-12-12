@@ -36,6 +36,7 @@ def _rollout_isolated_agents(
     body_genes: jnp.ndarray,
     energy_init: jnp.ndarray,
     hidden_init: jnp.ndarray,
+    gates: jnp.ndarray,
     params: SimParams,
     shape: WorldShape,
     c1_mode: int,
@@ -48,6 +49,17 @@ def _rollout_isolated_agents(
     Returns actions [M, horizon, 5].
     """
     m = weights.shape[0]
+    g_raw = jnp.where(params.evolve_sensor_gates == 1, jnp.asarray(gates, dtype=jnp.float32), 1.0)
+    g_obs = jnp.concatenate(
+        [
+            g_raw[:, 0:1],
+            jnp.repeat(g_raw[:, 1:2], 2, axis=-1),
+            jnp.repeat(g_raw[:, 2:3], 6, axis=-1),
+            jnp.repeat(g_raw[:, 3:4], 12, axis=-1),
+            jnp.ones((m, 3), dtype=jnp.float32),
+        ],
+        axis=-1,
+    )
     w = shape.world_size
     g = shape.grid_size
     center = jnp.array([w * 0.5, w * 0.5], dtype=jnp.float32)
@@ -98,6 +110,7 @@ def _rollout_isolated_agents(
             [r_vals, c1_vals, c2_vals, vision_zeros, jnp.stack([e_frac, speed, bias], axis=-1)],
             axis=-1,
         )
+        obs = obs * g_obs
         m_res = jnp.array([1.0] * 3 + [0.0] * 18 + [1.0] * 3, dtype=jnp.float32)
         m_vis = jnp.array([0.0] * 9 + [1.0] * 12 + [1.0] * 3, dtype=jnp.float32)
         m_orth = jnp.array([1.0] + [0.0] * 20 + [1.0] * 3, dtype=jnp.float32)
@@ -183,14 +196,19 @@ def evaluate_cic(
     body = jnp.asarray(np.asarray(state.body_genes)[chosen])
     energy = jnp.asarray(np.asarray(state.energy)[chosen])
     hidden = jnp.zeros((chosen.size, shape.hidden_dim), dtype=jnp.float32)
+    gates = (
+        jnp.asarray(np.asarray(state.sensor_gates)[chosen], dtype=jnp.float32)
+        if hasattr(state, "sensor_gates")
+        else jnp.ones((chosen.size, 4), dtype=jnp.float32)
+    )
 
     rollout = jax.jit(_rollout_isolated_agents, static_argnames=("shape", "c1_mode", "c2_mode", "horizon"))
 
-    a_ctrl = np.asarray(rollout(weights, body, energy, hidden, params, shape, 0, 0, horizon))
-    a_c1_l = np.asarray(rollout(weights, body, energy, hidden, params, shape, 1, 0, horizon))
-    a_c1_r = np.asarray(rollout(weights, body, energy, hidden, params, shape, -1, 0, horizon))
-    a_c2_l = np.asarray(rollout(weights, body, energy, hidden, params, shape, 0, 1, horizon))
-    a_c2_r = np.asarray(rollout(weights, body, energy, hidden, params, shape, 0, -1, horizon))
+    a_ctrl = np.asarray(rollout(weights, body, energy, hidden, gates, params, shape, 0, 0, horizon))
+    a_c1_l = np.asarray(rollout(weights, body, energy, hidden, gates, params, shape, 1, 0, horizon))
+    a_c1_r = np.asarray(rollout(weights, body, energy, hidden, gates, params, shape, -1, 0, horizon))
+    a_c2_l = np.asarray(rollout(weights, body, energy, hidden, gates, params, shape, 0, 1, horizon))
+    a_c2_r = np.asarray(rollout(weights, body, energy, hidden, gates, params, shape, 0, -1, horizon))
 
     # L2 action shift over (thrust, turn, bite)
     l2_c1 = 0.5 * (

@@ -161,6 +161,8 @@ def init_world(
     init_hue = jnp.full((n_max,), 0.35, dtype=jnp.float32)
     neutral_tag = jnp.full((n_max,), 0.35, dtype=jnp.float32)
     body_genes = jnp.stack([init_size, init_alpha, init_repro, init_hue], axis=-1)
+    init_g = jnp.clip(jnp.float32(params.init_sensor_gate), 0.0, 1.0)
+    sensor_gates = jnp.full((n_max, 4), init_g, dtype=jnp.float32)
 
     init_energy_val = 0.65 * params.max_internal_energy_per_mass * (2.0 ** 2)
     energy = jnp.where(alive, init_energy_val, 0.0).astype(jnp.float32)
@@ -193,6 +195,7 @@ def init_world(
         energy=energy,
         body_genes=body_genes,
         neutral_tag=neutral_tag,
+        sensor_gates=sensor_gates,
         brain_weights=brain_weights,
         hidden=hidden,
         last_actions=last_actions,
@@ -298,6 +301,18 @@ def build_observations(
     prop_obs = jnp.stack([e_frac, speed, bias], axis=-1)  # [N, 3]
 
     obs = jnp.concatenate([env_obs, vision_obs, prop_obs], axis=-1)
+    g_raw = jnp.where(params.evolve_sensor_gates == 1, state.sensor_gates, 1.0)
+    g_obs = jnp.concatenate(
+        [
+            g_raw[:, 0:1],
+            jnp.repeat(g_raw[:, 1:2], 2, axis=-1),
+            jnp.repeat(g_raw[:, 2:3], 6, axis=-1),
+            jnp.repeat(g_raw[:, 3:4], 12, axis=-1),
+            jnp.ones((n_max, 3), dtype=jnp.float32),
+        ],
+        axis=-1,
+    )
+    obs = obs * g_obs
     m_res = jnp.array([1.0] * 3 + [0.0] * 18 + [1.0] * 3, dtype=jnp.float32)
     m_vis = jnp.array([0.0] * 9 + [1.0] * 12 + [1.0] * 3, dtype=jnp.float32)
     m_orth = jnp.array([1.0] + [0.0] * 20 + [1.0] * 3, dtype=jnp.float32)
@@ -390,8 +405,11 @@ def step_world(
     )
     bite_cost = params.bite_cost_coeff * bite * jnp.power(size, 1.5)
     emit_cost = params.emit_cost_coeff * (emit_c1 + emit_c2)
+    ch_w = jnp.array([1.0, 2.0, 6.0, 12.0], dtype=jnp.float32)
+    active_g = jnp.where(params.evolve_sensor_gates == 1, state.sensor_gates, 1.0)
+    sense_cost = params.sense_cost_coeff * jnp.sum(active_g * ch_w[None, :], axis=-1)
     total_cost = jnp.where(
-        state.alive, (basal_cost + move_cost + bite_cost + emit_cost) * params.dt, 0.0
+        state.alive, (basal_cost + move_cost + bite_cost + emit_cost + sense_cost) * params.dt, 0.0
     )
 
     energy = state.energy - total_cost
@@ -512,8 +530,8 @@ def step_world(
     bite_target_after_death = jnp.where(alive_after_death, bite_target_id, jnp.int32(0))
 
     # 7. Asexual Reproduction + Gaussian Mutation (bijective rank pairing, zero collisions)
-    k_mut_body, k_jump, k_mut_neutral, k_mut_mask, k_mut_brain, k_jitter, k_next = jax.random.split(
-        state.rng_key, 7
+    k_mut_body, k_jump, k_mut_neutral, k_mut_gate, k_mut_mask, k_mut_brain, k_jitter, k_next = jax.random.split(
+        state.rng_key, 8
     )
     n_params = brain_weights_dim = state.brain_weights.shape[1]
 
@@ -538,6 +556,16 @@ def step_world(
         state.neutral_tag
         + jax.random.normal(k_mut_neutral, (n_max,), dtype=jnp.float32) * params.mutation_std_hue
     ) % 1.0
+    child_gates = jnp.where(
+        params.evolve_sensor_gates == 1,
+        jnp.clip(
+            state.sensor_gates
+            + jax.random.normal(k_mut_gate, (n_max, 4), dtype=jnp.float32) * params.mutation_std_gate,
+            0.0,
+            1.0,
+        ),
+        state.sensor_gates,
+    )
     child_body = jnp.stack([child_size, child_alpha, child_repro, child_hue], axis=-1)
     child_struct = structural_energy(child_size, params)
 
@@ -622,6 +650,9 @@ def step_world(
     neutral_tag_final = state.neutral_tag.at[slot_order].set(
         jnp.where(valid_pair, child_neutral[parent_order], state.neutral_tag[slot_order])
     )
+    gates_final = state.sensor_gates.at[slot_order].set(
+        jnp.where(valid_pair[:, None], child_gates[parent_order], state.sensor_gates[slot_order])
+    )
     brain_final = state.brain_weights.at[slot_order].set(
         jnp.where(valid_pair[:, None], child_brain[parent_order], state.brain_weights[slot_order])
     )
@@ -681,6 +712,7 @@ def step_world(
         energy=energy_final,
         body_genes=body_final,
         neutral_tag=neutral_tag_final,
+        sensor_gates=gates_final,
         brain_weights=brain_final,
         hidden=hidden_final,
         last_actions=actions_final,

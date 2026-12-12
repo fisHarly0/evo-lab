@@ -170,6 +170,20 @@ def compute_metrics(
         predator_neu_mean = _circular_mean_01(neutral_alive[p_mask])
         neu_species_dist = _circular_dist_01(grazer_neu_mean, predator_neu_mean)
 
+        gates_alive = (
+            np.asarray(state.sensor_gates, dtype=np.float32)[alive]
+            if hasattr(state, "sensor_gates")
+            else np.ones((pop, 4), dtype=np.float32)
+        )
+        gate_ortho_mean = float(np.mean(gates_alive[:, 0]))
+        gate_grad_mean = float(np.mean(gates_alive[:, 1]))
+        gate_chem_mean = float(np.mean(gates_alive[:, 2]))
+        gate_vis_mean = float(np.mean(gates_alive[:, 3]))
+        grz_gate_ortho = float(np.mean(gates_alive[g_mask, 0])) if np.any(g_mask) else -1.0
+        grz_gate_vis = float(np.mean(gates_alive[g_mask, 3])) if np.any(g_mask) else -1.0
+        prd_gate_ortho = float(np.mean(gates_alive[p_mask, 0])) if np.any(p_mask) else -1.0
+        prd_gate_vis = float(np.mean(gates_alive[p_mask, 3])) if np.any(p_mask) else -1.0
+
         # MODES-inspired phylogeny & trait divergence
         clades_alive = np.asarray(state.clade_id, dtype=np.int32)[alive]
         _, clade_counts = np.unique(clades_alive, return_counts=True)
@@ -211,6 +225,14 @@ def compute_metrics(
         grazer_neu_mean = -1.0
         predator_neu_mean = -1.0
         neu_species_dist = -1.0
+        gate_ortho_mean = -1.0
+        gate_grad_mean = -1.0
+        gate_chem_mean = -1.0
+        gate_vis_mean = -1.0
+        grz_gate_ortho = -1.0
+        grz_gate_vis = -1.0
+        prd_gate_ortho = -1.0
+        prd_gate_vis = -1.0
         active_clades = 0
         clade_entropy = 0.0
         mean_age = 0.0
@@ -255,6 +277,14 @@ def compute_metrics(
         "grazer_neu_mean": grazer_neu_mean,
         "predator_neu_mean": predator_neu_mean,
         "neu_species_dist": neu_species_dist,
+        "gate_ortho_mean": gate_ortho_mean,
+        "gate_grad_mean": gate_grad_mean,
+        "gate_chem_mean": gate_chem_mean,
+        "gate_vis_mean": gate_vis_mean,
+        "grz_gate_ortho": grz_gate_ortho,
+        "grz_gate_vis": grz_gate_vis,
+        "prd_gate_ortho": prd_gate_ortho,
+        "prd_gate_vis": prd_gate_vis,
         "oasis_phase": float((tick / params.oasis_drift_period) % 1.0) if params.oasis_drift_period > 0.0 else 0.0,
         "graze_flow": graze_flow,
         "predation_flow": predation_flow,

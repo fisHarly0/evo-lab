@@ -42,9 +42,22 @@ def _run_arena_rollout(
     shape: WorldShape,
     scenario: str,
     steps: int,
+    gates: jnp.ndarray | None = None,
 ) -> tuple[np.ndarray, dict[str, float]]:
     """Run deterministic non-reproducing arena rollout and return subsampled frames."""
     m = int(weights.shape[0])
+    g_raw = jnp.ones((m, 4), dtype=jnp.float32) if gates is None else jnp.asarray(gates, dtype=jnp.float32)
+    g_raw = jnp.where(params.evolve_sensor_gates == 1, g_raw, 1.0)
+    g_obs = jnp.concatenate(
+        [
+            g_raw[:, 0:1],
+            jnp.repeat(g_raw[:, 1:2], 2, axis=-1),
+            jnp.repeat(g_raw[:, 2:3], 6, axis=-1),
+            jnp.repeat(g_raw[:, 3:4], 12, axis=-1),
+            jnp.ones((m, 3), dtype=jnp.float32),
+        ],
+        axis=-1,
+    )
     w = shape.world_size
     g = shape.grid_size
     cell_size = w / g
@@ -109,6 +122,7 @@ def _run_arena_rollout(
             [r_vals, c1_vals, c2_vals, vision_zeros, jnp.stack([e_frac, speed, bias], axis=-1)],
             axis=-1,
         )
+        obs = obs * g_obs
         m_res = jnp.array([1.0] * 3 + [0.0] * 18 + [1.0] * 3, dtype=jnp.float32)
         m_vis = jnp.array([0.0] * 9 + [1.0] * 12 + [1.0] * 3, dtype=jnp.float32)
         m_orth = jnp.array([1.0] + [0.0] * 20 + [1.0] * 3, dtype=jnp.float32)
@@ -227,13 +241,30 @@ def run_arena_comparison(
     w0, b0, e0 = _sample_group_agents(state_gen0, params, n_agents, rng)
     w1, b1, e1 = _sample_group_agents(state_evolved, params, n_agents, rng)
 
+    # Extract evolved sensor gates for alive evolved sample (gen0 uses init_sensor_gate / ones)
+    rng_g = np.random.default_rng(rng_seed)
+    idx0 = np.flatnonzero(np.asarray(state_gen0.alive, dtype=bool))
+    ch0 = rng_g.choice(idx0, size=n_agents, replace=False) if idx0.size > n_agents else idx0
+    idx1 = np.flatnonzero(np.asarray(state_evolved.alive, dtype=bool))
+    ch1 = rng_g.choice(idx1, size=n_agents, replace=False) if idx1.size > n_agents else idx1
+    g0 = (
+        jnp.asarray(np.asarray(state_gen0.sensor_gates)[ch0], dtype=jnp.float32)
+        if hasattr(state_gen0, "sensor_gates")
+        else jnp.ones((w0.shape[0], 4), dtype=jnp.float32)
+    )
+    g1 = (
+        jnp.asarray(np.asarray(state_evolved.sensor_gates)[ch1], dtype=jnp.float32)
+        if hasattr(state_evolved, "sensor_gates")
+        else jnp.ones((w1.shape[0], 4), dtype=jnp.float32)
+    )
+
     center = [round(float(shape.world_size * 0.5), 2), round(float(shape.world_size * 0.5), 2)]
 
-    f0_frames, f0_sum = _run_arena_rollout(w0, b0, e0, params, shape, "forage", steps)
-    f1_frames, f1_sum = _run_arena_rollout(w1, b1, e1, params, shape, "forage", steps)
+    f0_frames, f0_sum = _run_arena_rollout(w0, b0, e0, params, shape, "forage", steps, gates=g0)
+    f1_frames, f1_sum = _run_arena_rollout(w1, b1, e1, params, shape, "forage", steps, gates=g1)
 
-    p0_frames, p0_sum = _run_arena_rollout(w0, b0, e0, params, shape, "plume", steps)
-    p1_frames, p1_sum = _run_arena_rollout(w1, b1, e1, params, shape, "plume", steps)
+    p0_frames, p0_sum = _run_arena_rollout(w0, b0, e0, params, shape, "plume", steps, gates=g0)
+    p1_frames, p1_sum = _run_arena_rollout(w1, b1, e1, params, shape, "plume", steps, gates=g1)
 
     return {
         "world_size": float(shape.world_size),

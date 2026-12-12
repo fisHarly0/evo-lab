@@ -245,6 +245,11 @@ def load_checkpoint_as_state(
         else jnp.full((n_max,), 0.35, dtype=jnp.float32)
     )
     tick_val = int(npz["tick"])
+    s_gates = (
+        jnp.asarray(npz["sensor_gates"], dtype=jnp.float32)
+        if "sensor_gates" in npz.files
+        else jnp.ones((n_max, 4), dtype=jnp.float32)
+    )
     fields: dict[str, Any] = {
         "alive": jnp.asarray(npz["alive"], dtype=jnp.bool_),
         "agent_id": jnp.asarray(npz["agent_id"], dtype=jnp.int32),
@@ -273,6 +278,8 @@ def load_checkpoint_as_state(
     }
     if hasattr(WorldState, "_fields") and "neutral_tag" in WorldState._fields:
         fields["neutral_tag"] = neutral
+    if hasattr(WorldState, "_fields") and "sensor_gates" in WorldState._fields:
+        fields["sensor_gates"] = s_gates
     return WorldState(**fields)
 
 
@@ -596,6 +603,7 @@ def _probe_batch_actions(
     warmup_obs: np.ndarray,
     warmup_ticks: int = 5,
     probe_ticks: int = 10,
+    gates: np.ndarray | None = None,
 ) -> np.ndarray:
     """Run deterministic CTRNN warmup + probe ticks; return mean actions [M, 5]."""
     import jax
@@ -606,6 +614,20 @@ def _probe_batch_actions(
     h = jnp.zeros((m, shape.hidden_dim), dtype=jnp.float32)
     w_np = warmup_obs.copy()
     p_np = obs_vec.copy()
+    if int(getattr(params, "evolve_sensor_gates", 0)) == 1 and gates is not None:
+        g_arr = np.asarray(gates, dtype=np.float32)
+        g_mult = np.concatenate(
+            [
+                g_arr[:, 0:1],
+                np.repeat(g_arr[:, 1:2], 2, axis=-1),
+                np.repeat(g_arr[:, 2:3], 6, axis=-1),
+                np.repeat(g_arr[:, 3:4], 12, axis=-1),
+                np.ones((m, 3), dtype=np.float32),
+            ],
+            axis=-1,
+        )
+        w_np = w_np * g_mult
+        p_np = p_np * g_mult
     mask_idx = int(getattr(params, "obs_channel_mask", 0))
     if mask_idx == 1:
         w_np[:, 3:21] = 0.0
@@ -665,6 +687,11 @@ def evaluate_visual_counterfactuals(
     alive = np.asarray(state_evolved.alive, dtype=bool)
     body = np.asarray(state_evolved.body_genes, dtype=np.float32)
     weights = np.asarray(state_evolved.brain_weights, dtype=np.float32)
+    all_gates = (
+        np.asarray(state_evolved.sensor_gates, dtype=np.float32)
+        if hasattr(state_evolved, "sensor_gates")
+        else np.ones((shape.max_agents, 4), dtype=np.float32)
+    )
 
     g_idx = np.flatnonzero(alive & (body[:, 1] < 0.25))
     p_idx = np.flatnonzero(alive & (body[:, 1] > 0.65))
@@ -680,18 +707,24 @@ def evaluate_visual_counterfactuals(
 
     gen0_state = init_world(shape, params, seed=seed + 555, init_pop=min(max_per_group, shape.max_agents))
     gen0_idx = np.arange(min(max_per_group, shape.max_agents))
+    gen0_gates = (
+        np.asarray(gen0_state.sensor_gates, dtype=np.float32)[gen0_idx]
+        if hasattr(gen0_state, "sensor_gates")
+        else np.ones((gen0_idx.size, 4), dtype=np.float32)
+    )
 
-    groups: list[tuple[str, np.ndarray, np.ndarray]] = []
+    groups: list[tuple[str, np.ndarray, np.ndarray, np.ndarray]] = []
     if g_idx.size > 0:
         sel = g_idx if g_idx.size <= max_per_group else rng.choice(g_idx, max_per_group, replace=False)
-        groups.append(("evolved_grazers", weights[sel], body[sel, 3]))
+        groups.append(("evolved_grazers", weights[sel], body[sel, 3], all_gates[sel]))
     if p_idx.size > 0:
         sel = p_idx if p_idx.size <= max_per_group else rng.choice(p_idx, max_per_group, replace=False)
-        groups.append(("evolved_predators", weights[sel], body[sel, 3]))
+        groups.append(("evolved_predators", weights[sel], body[sel, 3], all_gates[sel]))
     groups.append((
         "gen0_random",
         np.asarray(gen0_state.brain_weights, dtype=np.float32)[gen0_idx],
         np.asarray(gen0_state.body_genes, dtype=np.float32)[gen0_idx, 3],
+        gen0_gates,
     ))
 
     results: dict[str, Any] = {
@@ -705,11 +738,11 @@ def evaluate_visual_counterfactuals(
     same_scale = float(getattr(params, "hue_same_scale", 1.0)) * hue_scale
     abs_scale = float(getattr(params, "hue_abs_scale", 1.0)) * hue_scale
 
-    for name, w_arr, hues in groups:
+    for name, w_arr, hues, g_arr in groups:
         m = int(w_arr.shape[0])
         wt_j = jnp.asarray(w_arr, dtype=jnp.float32)
         base = _make_base_obs(m)
-        a_void = _probe_batch_actions(wt_j, params, shape, base, base)
+        a_void = _probe_batch_actions(wt_j, params, shape, base, base, gates=g_arr)
 
         # 1. Food chemotaxis probe: R_left > R_right vs R_right > R_left
         obs_rl = base.copy()
@@ -718,15 +751,15 @@ def evaluate_visual_counterfactuals(
         obs_rr = base.copy()
         obs_rr[:, 1] = 0.1
         obs_rr[:, 2] = 0.8
-        a_rl = _probe_batch_actions(wt_j, params, shape, obs_rl, base)
-        a_rr = _probe_batch_actions(wt_j, params, shape, obs_rr, base)
+        a_rl = _probe_batch_actions(wt_j, params, shape, obs_rl, base, gates=g_arr)
+        a_rr = _probe_batch_actions(wt_j, params, shape, obs_rr, base, gates=g_arr)
         food_turn_bias = 0.5 * ((a_rl[:, 1] - a_void[:, 1]) - (a_rr[:, 1] - a_void[:, 1]))
 
         # 1b. Orthokinesis probe: barren desert (r=0.0) vs rich oasis (r=0.8)
         obs_desert = _make_base_obs(m, r_level=0.0)
         obs_rich = _make_base_obs(m, r_level=0.8)
-        a_des = _probe_batch_actions(wt_j, params, shape, obs_desert, obs_desert)
-        a_rich = _probe_batch_actions(wt_j, params, shape, obs_rich, obs_rich)
+        a_des = _probe_batch_actions(wt_j, params, shape, obs_desert, obs_desert, gates=g_arr)
+        a_rich = _probe_batch_actions(wt_j, params, shape, obs_rich, obs_rich, gates=g_arr)
         d_thrust_rd = a_rich[:, 0] - a_des[:, 0]
         d_turn_rd = np.abs(a_rich[:, 1]) - np.abs(a_des[:, 1])
 
@@ -739,8 +772,8 @@ def evaluate_visual_counterfactuals(
         obs_d4[:, 9:13] = np.stack([np.full(m, inv_d4), np.full(m, -0.25), same_own, abs_own], axis=-1)
         obs_d20 = base.copy()
         obs_d20[:, 9:13] = np.stack([np.full(m, inv_d20), np.full(m, -0.25), same_own, abs_own], axis=-1)
-        a_d4 = _probe_batch_actions(wt_j, params, shape, obs_d4, base)
-        a_d20 = _probe_batch_actions(wt_j, params, shape, obs_d20, base)
+        a_d4 = _probe_batch_actions(wt_j, params, shape, obs_d4, base, gates=g_arr)
+        a_d20 = _probe_batch_actions(wt_j, params, shape, obs_d20, base, gates=g_arr)
         diff_d4_void = a_d4[:, 2] - a_void[:, 2]
         diff_d4_d20 = a_d4[:, 2] - a_d20[:, 2]
 
@@ -757,9 +790,9 @@ def evaluate_visual_counterfactuals(
             obs_r = base.copy()
             obs_r[:, 17:21] = np.stack([np.full(m, inv_d8), np.full(m, rel_sz), same_c, abs_c], axis=-1)
 
-            ac = _probe_batch_actions(wt_j, params, shape, obs_c, base)
-            al = _probe_batch_actions(wt_j, params, shape, obs_l, base)
-            ar = _probe_batch_actions(wt_j, params, shape, obs_r, base)
+            ac = _probe_batch_actions(wt_j, params, shape, obs_c, base, gates=g_arr)
+            al = _probe_batch_actions(wt_j, params, shape, obs_l, base, gates=g_arr)
+            ar = _probe_batch_actions(wt_j, params, shape, obs_r, base, gates=g_arr)
             turn_bias = 0.5 * ((al[:, 1] - a_void[:, 1]) - (ar[:, 1] - a_void[:, 1]))
             d_bite = ac[:, 2] - a_void[:, 2]
             d_thrust = ac[:, 0] - a_void[:, 0]
@@ -792,9 +825,9 @@ def evaluate_visual_counterfactuals(
                 ol[:, 13:17] = np.stack([np.full(m, inv_d8), np.full(m, rel_sz), same_c, abs_c], axis=-1)
                 or_ = base.copy()
                 or_[:, 17:21] = np.stack([np.full(m, inv_d8), np.full(m, rel_sz), same_c, abs_c], axis=-1)
-                ac = _probe_batch_actions(wt_j, params, shape, oc, base)
-                al = _probe_batch_actions(wt_j, params, shape, ol, base)
-                ar = _probe_batch_actions(wt_j, params, shape, or_, base)
+                ac = _probe_batch_actions(wt_j, params, shape, oc, base, gates=g_arr)
+                al = _probe_batch_actions(wt_j, params, shape, ol, base, gates=g_arr)
+                ar = _probe_batch_actions(wt_j, params, shape, or_, base, gates=g_arr)
                 tb = 0.5 * ((al[:, 1] - a_void[:, 1]) - (ar[:, 1] - a_void[:, 1]))
                 raw_c[t_name] = ac
                 raw_tb[t_name] = tb

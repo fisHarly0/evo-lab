@@ -426,3 +426,46 @@ def test_obs_channel_mask_and_zero_desert_clamp() -> None:
     assert float(cic_masked["cic_l2_c1"]) == 0.0
     assert float(cic_masked["cic_l2_c2"]) == 0.0
 
+
+def test_evolvable_sensor_gates_and_metabolic_cost() -> None:
+    from evo_lab.analysis.cic import evaluate_cic
+    from evo_lab.sim.world import build_observations
+
+    shape = WorldShape(max_agents=64, grid_size=32, world_size=128.0)
+    pg = make_preset("exp1a")._replace(
+        evolve_sensor_gates=1,
+        init_sensor_gate=0.8,
+        mutation_std_gate=0.08,
+        sense_cost_coeff=0.002,
+    )
+    s0 = init_world(shape, pg, seed=83, init_pop=32)
+    np.testing.assert_allclose(np.asarray(s0.sensor_gates), 0.8, atol=1e-6)
+    s1, stats = run_chunk(s0, pg, shape, 100)
+    m = compute_metrics(s1, stats, pg, shape.world_size)
+    assert abs(m["rel_energy_residual"]) < 1e-5
+    gates_alive = np.asarray(s1.sensor_gates)[np.asarray(s1.alive)]
+    assert float(np.min(gates_alive)) >= 0.0 and float(np.max(gates_alive)) <= 1.0
+    assert 0.0 <= m["gate_ortho_mean"] <= 1.0
+
+    n = shape.max_agents
+    dx = jnp.zeros((n, n), dtype=jnp.float32)
+    dy = jnp.zeros((n, n), dtype=jnp.float32)
+    dist = jnp.full((n, n), 10.0, dtype=jnp.float32)
+    cos_rel = jnp.ones((n, n), dtype=jnp.float32)
+    sin_rel = jnp.zeros((n, n), dtype=jnp.float32)
+    alive = np.asarray(s1.alive)
+
+    s_zero_g = s1._replace(sensor_gates=jnp.zeros((n, 4), dtype=jnp.float32))
+    obs_z = np.asarray(build_observations(s_zero_g, pg, shape, dx, dy, dist, cos_rel, sin_rel))
+    assert float(np.max(np.abs(obs_z[alive, :21]))) == 0.0
+    cic_z = evaluate_cic(s_zero_g, pg, shape, n_trials=16, horizon=10)
+    assert cic_z["valid"] is True
+    assert float(cic_z["cic_l2_c1"]) == 0.0 and float(cic_z["cic_l2_c2"]) == 0.0
+
+    ortho_g = jnp.broadcast_to(jnp.array([[1.0, 0.0, 0.0, 0.0]], dtype=jnp.float32), (n, 4))
+    obs_o = np.asarray(
+        build_observations(s1._replace(sensor_gates=ortho_g), pg, shape, dx, dy, dist, cos_rel, sin_rel)
+    )
+    assert float(np.max(np.abs(obs_o[alive, 1:21]))) == 0.0
+    assert float(np.max(np.abs(obs_o[alive, 0]))) > 0.0
+

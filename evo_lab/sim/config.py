@@ -84,6 +84,10 @@ class SimParams(NamedTuple):
     closed_box: int = 0
     desert_zero_clamp: float = 0.05
     obs_channel_mask: int = 0  # 0=all, 1=res_only, 2=vis_only, 3=ortho_only
+    evolve_sensor_gates: int = 0
+    init_sensor_gate: float = 1.0
+    mutation_std_gate: float = 0.08
+    sense_cost_coeff: float = 0.0
 
 
 def make_preset(name: str) -> SimParams:
