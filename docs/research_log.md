@@ -1464,3 +1464,21 @@ Cycle 24 在 `3` 粒种子 `[1601..1603]` 上看到 `mid_cost0005`（`init=0.5, 
    - `check_physical_invariants` 逐字段追踪全 Chunk **最早异常步下标与世界步 `first_bad_tick`**，区分实际坏步与块末 `failed_chunk_end_tick`，并补全 `mean_emit_c1/2` / `max_abs_step_residual` 非负、`abs(energy_residual) <= max_abs_step_residual + 1e-5` 及 `(poison_deaths + poison_deaths_overlap) == poison_threshold_hits` 分划检查；
    - 强制 `meta.json` 必须包含 `actual_tick` 并与 `state.tick`、`meta.ticks`、`run_summary.completed_ticks` 及末条轨迹 `tick` 一致；将 `train_code_digest` / `train_protocol` 与评估脚本指纹解耦，支持先存终态后复用。
 3. **新增同环境确定性校验入口**：新增 `scripts/check_t4_determinism.py`，在正式 `pilot` 前对 `deadzone_gate` 与 `continuous_gate_matched`（种子 `2201`）各复跑 `500` 步核验同设备状态摘要与能量逐位一致。
+
+
+### 七、Cycle 28A-v3 Pilot 实测与 Cycle 28B / Phase 5 自主因果研究（`blind` 递归稳态吸引子与开环—闭环脱钩）
+
+本轮严格遵循预注册协议（`docs/cycle28b_prereg_protocol.md`）推进并完成了全部 5 个阶段：先于上机前在本地完成 v3 工程加固（`8b0067f`），再执行单次授权 Colab T4（`Tesla T4`, `cuda:0`, `JAX 0.11.1`, `668,000` 世界步, 墙钟 `2066.6s`）完成确定性核验（`DETERMINISM_OK=True`）与 20k `pilot`（`27/27` 终态验签入库，`invariants_ok=True`, `max |rel_res| = 4.684×10⁻⁶`），随后在本地 CPU 复用全部 `27` 份 20k 终态跑完 28B 同脑因果干预、Phase-5 反例（平铺均匀世界 + `drift=1000`）以及机制追踪（`constant_all_sensory_freeze`）。**保留验证种子 `[2301..2305]` 全程严格未触及、未查看。**
+
+1. **Cycle 28A-v3（20k T4 Pilot, `[2201..2203]`）核心量化结果**：
+   - `full_low_gain vs full_raw` = **`0.9790`**（`[0.9930, 0.9440, 1.0000]`, `p=0.0013`, `noclone s2201=0.9970`）：统一把所有外感衰减至 `0.2308` 即可在 3/3 种子碾压原始全感官；
+   - `deadzone_gate vs continuous_gate_matched`（`σ=0.052` 配平）= **`0.6771`**（`[0.6170, 0.7600, 0.6545]`, `p=0.0537`）：死区组视觉静默率达 `[93.10%, 87.31%, 51.16%]`（对比连续门 `[27.89%, 30.74%, 22.03%]` 与 50k 谱系 100 代中性基线 `35.94%` vs `5.81%`）；
+   - `full_normalized vs full_total_rms_matched` = `0.7530`（`[1.0000, 0.9890, 0.2699]`, `p=0.4049`）：初始 `T0` 总外感 RMS 精确配平，但演化中 `ext_all` RMS 比值分化（`s2201 ~1.90`, `s2202 1.33→0.67`, `s2203 1.86→1.00` 且出现 `43` 只捕食者）；
+   - **`ortho_only vs blind`** = **`0.3648`**（`[0.7011, 0.3724, 0.0210]`, `noclone s2203=0.0068`）：`blind` 在 2/3 种子大幅胜出并维持更高种群与平均年龄。
+2. **Cycle 28B 同一演化脑因果干预（本地 CPU, `640` 槽, `W=500, R=8`）推翻 H1 能量趋性主假说**：
+   - **主假说 `H1` 未成立（支持 `H4` 脱钩 + 修正版 `H3`）**：`blind` 组虽具有明显 Level-1 开环 `obs[21]` 响应（`L2_delta = 0.1115`），但在闭环 `mean_cum_graze_per_founder` 上，`real = 219.46` 对比 `donor_replay = 217.78`（仅差 **`+1.68 / +0.77%`**, `[+0.34%, +1.03%, +0.94%]`, `CI=[-0.39, +3.74]`）与 `sign_inverted_e = 219.14`（仅差 **`+0.32 / +0.15%`**）均远低于预注册 `5%` MME；然而把 16 维递归隐态清零（`memoryless`）却导致 **3/3** 种子崩溃（`217.78→13.64`, `221.89→183.56`, `218.71→8.64`，均值 `-68.7%`）。
+   - **同脑 `constant_all_sensory_freeze` 决定性归因**：把 `blind` 的**全部感官通道 `obs[0..22]`（含 `obs[21]` 能量与 `obs[22]` 速度）同时冻结为固定均值**、仅保留偏置 `obs[23]=1.0` 与递归隐态动力学，3 种子竟取得 **`218.82`**（`[219.16, 220.15, 217.16]`，仅比完整闭环低 **`-0.29%`**）——证明 `blind` 赖以生存的并非实时闭环内感反馈，而是由偏置输入和 16 维循环隐态共同维持的**低速巡航稳态吸引子**（`thrust=0.247, |turn|=0.067`）。
+   - **同脑 `2×2` 外感替代检验不成立**：`ortho_only` 遮蔽脚下 `obs[0]` 后的内能交互项 `I_sub = Δ_masked - Δ_visible = +1.06`（`[-2.02, +0.14, +5.07]`, `N=3` `CI=[-7.96, +10.09]`）；即使当场遮蔽 `ortho_only s2203` 的 `obs[0]`（`129.78→132.03`），其觅食量仍远低于 `blind`（`218.71`）。
+3. **关键反证与边界记录**：
+   - **平铺均匀反例 3/3 反转**：在与斑块场均值（`0.5974`）及归一化尺度精确相等的全平铺场中，`blind` 的 `real - donor_replay` 3/3 种子一致反转为 `-1.01`（`-0.48%`, `[-1.07, -1.07, -0.88]`），`real - sign_inverted_e = -3.06`（3/3 负），否定了“非空间代谢节流（H2）”解释。
+   - **次级生活史剪刀差（待查边界）**：断开或反转 `obs[21]` 使 500 步内创始体存活率在 `3/3` 种子一致下降（`0.936 → 0.814 → 0.775`），伴随出生数 3/3 上升（`8.28 → 8.41 → 9.08`），高周转部分掩盖了群体总量差距；同时人工 `ars_positive` 正对照在 `W=500` 斑块场受繁殖拆能干扰录得 `real = 83.58 < replay = 93.75`。完整报告与复算清单见 [docs/c28_executive_report.md](c28_executive_report.md) 及 `scripts/reproduce_c28_findings.py`。

@@ -330,10 +330,13 @@ def compute_state_observations(
     return build_observations(state, params, shape, dx, dy, dist, cos_rel, sin_rel)
 
 
-def step_world(
+def _step_world_core(
     state: WorldState,
     params: SimParams,
     shape: WorldShape,
+    obs_replace_vals: jnp.ndarray | None = None,
+    obs_replace_mask: jnp.ndarray | None = None,
+    force_memoryless: int = 0,
 ) -> tuple[WorldState, StepStats]:
     """Execute one pure-JAX physical, metabolic, ecological, and evolutionary tick."""
     n_max = shape.max_agents
@@ -359,9 +362,15 @@ def step_world(
     cos_rel = (dx * fwd_x[:, None] + dy * fwd_y[:, None]) / dist
     sin_rel = (-dx * fwd_y[:, None] + dy * fwd_x[:, None]) / dist
 
-    # 2. Sensing & vectorized CTRNN forward pass
+    # 2. Sensing & vectorized CTRNN forward pass (with optional pure-observation causal hook)
     obs = build_observations(state, params, shape, dx, dy, dist, cos_rel, sin_rel)
-    hidden_in = jnp.where(params.memoryless_brain == 1, 0.0, state.hidden)
+    if obs_replace_mask is not None and obs_replace_vals is not None:
+        obs = jnp.where(obs_replace_mask, obs_replace_vals, obs)
+        obs = jnp.where(state.alive[:, None], obs, 0.0)
+    if force_memoryless == 1:
+        hidden_in = jnp.zeros_like(state.hidden)
+    else:
+        hidden_in = jnp.where(params.memoryless_brain == 1, 0.0, state.hidden)
     forward_vmap = jax.vmap(
         partial(
             forward_brain,
@@ -869,6 +878,36 @@ def step_world(
         predator_on_grazer_assim=predator_on_grazer_assim_step,
     )
     return next_state, stats
+
+
+@partial(jax.jit, static_argnames=("shape",))
+def step_world(
+    state: WorldState,
+    params: SimParams,
+    shape: WorldShape,
+) -> tuple[WorldState, StepStats]:
+    """Execute one pure-JAX physical, metabolic, ecological, and evolutionary tick."""
+    return _step_world_core(state, params, shape)
+
+
+@partial(jax.jit, static_argnames=("shape", "force_memoryless"))
+def step_world_with_obs_override(
+    state: WorldState,
+    params: SimParams,
+    shape: WorldShape,
+    obs_replace_vals: jnp.ndarray,
+    obs_replace_mask: jnp.ndarray,
+    force_memoryless: int = 0,
+) -> tuple[WorldState, StepStats]:
+    """Advance physics identically to step_world while intervening strictly on brain observation/hidden inputs."""
+    return _step_world_core(
+        state,
+        params,
+        shape,
+        obs_replace_vals=obs_replace_vals,
+        obs_replace_mask=obs_replace_mask,
+        force_memoryless=force_memoryless,
+    )
 
 
 @partial(jax.jit, static_argnames=("shape", "n_steps"))
