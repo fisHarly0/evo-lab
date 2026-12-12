@@ -1,4 +1,4 @@
-"""Cycle 30 experiment runner: N=5 toxic ecology confirmation & sighted-vs-blind predator duels."""
+"""Cycle 30 experiment runner [ARC B FROZEN / P0-HARDENED PENDING DIRECTION-1 COMPLETION]."""
 
 from __future__ import annotations
 
@@ -9,30 +9,29 @@ from pathlib import Path
 from typing import Any
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from evo_lab.analysis.diagnostics import load_checkpoint_as_state
+from evo_lab.analysis.experiment_utils import (
+    build_shuffled_mixed_state,
+    check_physical_invariants,
+    classify_duel_outcome,
+    get_git_sha,
+    load_verified_checkpoint,
+    make_run_fingerprint,
+    sample_trophic_pool,
+    save_checkpoint_with_meta,
+)
 from evo_lab.analysis.metrics import _circular_dist_01, _circular_mean_01, compute_metrics
 from evo_lab.sim.config import SimParams, WorldShape, make_preset
-from evo_lab.sim.state import WorldState, max_internal_energy
-from evo_lab.sim.world import compute_total_energy, init_world, run_chunk
-from scripts.run_cycle29 import _save_ckpt, predator_aposematism_probe
+from evo_lab.sim.state import WorldState
+from evo_lab.sim.world import init_world, run_chunk
+from scripts.run_cycle29 import predator_aposematism_probe
 
 HUE_WEIGHT_ROWS = [11, 12, 15, 16, 19, 20]
-
-
-def _sample_mask_idx(state: WorldState, mask: np.ndarray, n: int, rng: np.random.Generator) -> np.ndarray:
-    pool = np.flatnonzero(mask)
-    if pool.size == 0:
-        pool = np.flatnonzero(np.asarray(state.alive, dtype=bool))
-    if pool.size == 0:
-        raise ValueError("Cannot sample from extinct state")
-    return rng.choice(pool, size=n, replace=(pool.size < n))
 
 
 def _zero_hue_input_weights(weights: np.ndarray, obs_dim: int = 24, hidden_dim: int = 16) -> np.ndarray:
@@ -59,78 +58,52 @@ def _run_predator_duel(
 ) -> dict[str, Any]:
     rng = np.random.default_rng(seed)
 
-    alive_s = np.asarray(st_sighted.alive, dtype=bool)
-    alpha_s = np.asarray(st_sighted.body_genes, dtype=np.float32)[:, 1]
-    alive_o = np.asarray(st_opp_prd.alive, dtype=bool)
-    alpha_o = np.asarray(st_opp_prd.body_genes, dtype=np.float32)[:, 1]
+    samp_grz = sample_trophic_pool(st_sighted, "grazer", n_grz_shared, rng, min_pool=2)
+    samp_pa = sample_trophic_pool(st_sighted, "predator", n_prd_each, rng, min_pool=2)
+    samp_pb = sample_trophic_pool(st_opp_prd, "predator", n_prd_each, rng, min_pool=2)
 
-    idx_grz = _sample_mask_idx(st_sighted, alive_s & (alpha_s < 0.25), n_grz_shared, rng)
-    idx_pa = _sample_mask_idx(st_sighted, alive_s & (alpha_s > 0.65), n_prd_each, rng)
-    idx_pb = _sample_mask_idx(st_opp_prd, alive_o & (alpha_o > 0.65), n_prd_each, rng)
+    if not samp_grz["ok"] or not samp_pa["ok"] or not samp_pb["ok"]:
+        return {
+            "status": "not_evaluable",
+            "reason": f"G:{samp_grz['reason']}|PA:{samp_pa['reason']}|PB:{samp_pb['reason']}",
+            "n_prdA": None,
+            "n_prdB": None,
+            "n_clA": None,
+            "n_clB": None,
+            "sh_prdA": None,
+            "win_a": None,
+            "pool_g": samp_grz["pool_size"],
+            "pool_pa": samp_pa["pool_size"],
+            "pool_pb": samp_pb["pool_size"],
+            "abs_rr": 0.0,
+            "invariants_ok": True,
+        }
 
-    total = n_grz_shared + 2 * n_prd_each
-    n_max = shape.max_agents
-    if total > n_max:
-        raise ValueError(f"Mixed duel pop {total} exceeds max_agents={n_max}")
-
-    sl_g = slice(0, n_grz_shared)
-    sl_a = slice(n_grz_shared, n_grz_shared + n_prd_each)
-    sl_b = slice(n_grz_shared + n_prd_each, total)
-
-    st = init_world(shape, params, seed=seed, init_pop=total)
-    body = np.zeros((n_max, 4), dtype=np.float32)
-    body[sl_g] = np.asarray(st_sighted.body_genes, dtype=np.float32)[idx_grz]
-    body[sl_a] = np.asarray(st_sighted.body_genes, dtype=np.float32)[idx_pa]
-    body[sl_b] = np.asarray(st_opp_prd.body_genes, dtype=np.float32)[idx_pb]
-
-    neutral = np.zeros((n_max,), dtype=np.float32)
-    neutral[sl_g] = np.asarray(st_sighted.neutral_tag, dtype=np.float32)[idx_grz]
-    neutral[sl_a] = np.asarray(st_sighted.neutral_tag, dtype=np.float32)[idx_pa]
-    neutral[sl_b] = np.asarray(st_opp_prd.neutral_tag, dtype=np.float32)[idx_pb]
-
-    tox = np.zeros((n_max,), dtype=np.float32)
-    tox[sl_g] = np.asarray(st_sighted.toxin_gene, dtype=np.float32)[idx_grz]
-    tox[sl_a] = np.asarray(st_sighted.toxin_gene, dtype=np.float32)[idx_pa]
-    tox[sl_b] = np.asarray(st_opp_prd.toxin_gene, dtype=np.float32)[idx_pb]
-
-    gates = np.ones((n_max, 4), dtype=np.float32)
-    if opp_sensor_gate_zero:
-        gates[sl_b] = 0.0
-
-    weights = np.zeros((n_max, st_sighted.brain_weights.shape[1]), dtype=np.float32)
-    weights[sl_g] = np.asarray(st_sighted.brain_weights, dtype=np.float32)[idx_grz]
-    weights[sl_a] = np.asarray(st_sighted.brain_weights, dtype=np.float32)[idx_pa]
-    w_b = np.asarray(st_opp_prd.brain_weights, dtype=np.float32)[idx_pb]
+    w_b = np.asarray(st_opp_prd.brain_weights, dtype=np.float32)[samp_pb["indices"]]
     if opp_mask_hue_weights:
         w_b = _zero_hue_input_weights(w_b, obs_dim=shape.obs_dim, hidden_dim=shape.hidden_dim)
-    weights[sl_b] = w_b
 
-    clades = np.zeros((n_max,), dtype=np.int32)
-    clades[sl_g] = 10  # shared empirical grazers
-    clades[sl_a] = 1   # sighted predators
-    clades[sl_b] = 2   # blind/hue-blind predators
-
-    e_init = np.zeros((n_max,), dtype=np.float32)
-    sizes = body[:total, 0]
-    e_init[:total] = 0.65 * np.asarray(max_internal_energy(jnp.asarray(sizes), params), dtype=np.float32)
-
-    st = st._replace(
-        clade_id=jnp.asarray(clades, dtype=jnp.int32),
-        body_genes=jnp.asarray(body, dtype=jnp.float32),
-        neutral_tag=jnp.asarray(neutral, dtype=jnp.float32),
-        sensor_gates=jnp.asarray(gates, dtype=jnp.float32),
-        toxin_gene=jnp.asarray(tox, dtype=jnp.float32),
-        brain_weights=jnp.asarray(weights, dtype=jnp.float32),
-        energy=jnp.asarray(e_init, dtype=jnp.float32),
-        cum_solar_in=jnp.float32(0.0),
-        cum_solar_comp=jnp.float32(0.0),
-        cum_heat_out=jnp.float32(0.0),
-        cum_heat_comp=jnp.float32(0.0),
+    st = build_shuffled_mixed_state(
+        cohorts=[
+            {"clade_label": 10, "state": st_sighted, "indices": samp_grz["indices"], "gate_override": 1.0},
+            {"clade_label": 1, "state": st_sighted, "indices": samp_pa["indices"], "gate_override": 1.0},
+            {
+                "clade_label": 2,
+                "state": st_opp_prd,
+                "indices": samp_pb["indices"],
+                "gate_override": 0.0 if opp_sensor_gate_zero else 1.0,
+                "weights_override": w_b,
+            },
+        ],
+        params=params,
+        shape=shape,
+        seed=seed,
     )
-    st = st._replace(initial_total_energy=compute_total_energy(st, params))
 
     st_end, chunk_stats = run_chunk(st, params, shape, ticks)
     m = compute_metrics(st_end, chunk_stats, params, shape.world_size)
+    inv = check_physical_invariants(chunk_stats, m["rel_energy_residual"])
+
     alive_e = np.asarray(st_end.alive, dtype=bool)
     clades_e = np.asarray(st_end.clade_id, dtype=np.int32)
     alpha_e = np.asarray(st_end.body_genes, dtype=np.float32)[:, 1]
@@ -138,25 +111,29 @@ def _run_predator_duel(
     n_pb = int(np.sum(alive_e & (clades_e == 2) & (alpha_e > 0.65)))
     n_ca = int(np.sum(alive_e & (clades_e == 1)))
     n_cb = int(np.sum(alive_e & (clades_e == 2)))
-    sh_p = float(n_pa / max(1, n_pa + n_pb))
+    outcome = classify_duel_outcome(n_pa, n_pb, init_share_a=0.5)
     return {
+        "status": outcome["status"],
         "n_prdA": n_pa,
         "n_prdB": n_pb,
         "n_clA": n_ca,
         "n_clB": n_cb,
-        "sh_prdA": round(sh_p, 4),
-        "abs_rr": abs(float(m["rel_energy_residual"])),
+        "sh_prdA": outcome["share_a"],
+        "win_a": outcome["win_a"],
+        "pool_g": samp_grz["pool_size"],
+        "pool_pa": samp_pa["pool_size"],
+        "uniq_pa": samp_pa["unique_founders"],
+        "pool_pb": samp_pb["pool_size"],
+        "uniq_pb": samp_pb["unique_founders"],
+        "abs_rr": inv["abs_rel_residual"],
+        "min_cell_r": inv["min_cell_r"],
+        "min_corpse_heat": inv["min_corpse_heat"],
+        "min_graze_flow": inv["min_graze_flow"],
+        "bite_hits": inv["bite_hits"],
+        "poison_dmg": inv["poison_dmg"],
+        "poison_deaths": inv["poison_deaths"],
+        "invariants_ok": inv["ok"],
     }
-
-
-def _round_dict(obj: Any) -> Any:
-    if isinstance(obj, float):
-        return round(obj, 4)
-    if isinstance(obj, dict):
-        return {k: _round_dict(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_round_dict(v) for v in obj]
-    return obj
 
 
 def main() -> None:
@@ -175,6 +152,9 @@ def main() -> None:
         t_cost = args.toxin_cost
     if args.toxin_damage is not None:
         t_dmg = args.toxin_damage
+
+    protocol = "cycle30_quick" if args.quick else "cycle30_full"
+    git_sha = get_git_sha(ROOT)
 
     if args.quick:
         shape = WorldShape(max_agents=32, grid_size=16, world_size=128.0)
@@ -210,27 +190,50 @@ def main() -> None:
     states: dict[tuple[str, int], WorldState] = {}
     part1: list[dict[str, Any]] = []
     max_rr_p1 = 0.0
+    all_invariants_ok = True
 
     for cname, cparams in conds:
         s_rows = []
         for s in seeds:
-            cdir = args.out_dir / f"{cname}_s{s}"
+            fp, meta = make_run_fingerprint(cname, cparams, shape, s, init_pop, ticks, protocol, git_sha=git_sha)
+            cdir = args.out_dir / f"{cname}_s{s}_{fp}"
             ckpt = cdir / "checkpoint_final.npz"
             seed_rr = 0.0
+            min_r = float("inf")
+            min_ch = float("inf")
+            min_gf = float("inf")
+            total_bites = 0
+            total_pdmg = 0.0
+            total_pdeaths = 0
             if ckpt.exists():
-                st = load_checkpoint_as_state(ckpt, shape, cparams)
-                st_t, chunk_stats = run_chunk(st, cparams, shape, 1)
-                m = compute_metrics(st_t, chunk_stats, cparams, shape.world_size)
-                seed_rr = max(seed_rr, abs(float(m["rel_energy_residual"])))
-                st = load_checkpoint_as_state(ckpt, shape, cparams)
+                st = load_verified_checkpoint(cdir, shape, cparams, fp)
+                _, chunk_stats = run_chunk(st, cparams, shape, 1)
                 m = compute_metrics(st, chunk_stats, cparams, shape.world_size)
+                inv = check_physical_invariants(chunk_stats, m["rel_energy_residual"])
+                seed_rr = inv["abs_rel_residual"]
+                min_r = inv["min_cell_r"]
+                min_ch = inv["min_corpse_heat"]
+                min_gf = inv["min_graze_flow"]
+                total_bites = inv["bite_hits"]
+                total_pdmg = inv["poison_dmg"]
+                total_pdeaths = inv["poison_deaths"]
+                all_invariants_ok = all_invariants_ok and inv["ok"]
             else:
                 st = init_world(shape, cparams, seed=s, init_pop=init_pop)
                 for _ in range(ticks // chunk):
                     st, chunk_stats = run_chunk(st, cparams, shape, chunk)
                     m = compute_metrics(st, chunk_stats, cparams, shape.world_size)
-                    seed_rr = max(seed_rr, abs(float(m["rel_energy_residual"])))
-                _save_ckpt(st, cdir)
+                    inv = check_physical_invariants(chunk_stats, m["rel_energy_residual"])
+                    seed_rr = max(seed_rr, inv["abs_rel_residual"])
+                    min_r = min(min_r, inv["min_cell_r"])
+                    min_ch = min(min_ch, inv["min_corpse_heat"])
+                    min_gf = min(min_gf, inv["min_graze_flow"])
+                    total_bites += inv["bite_hits"]
+                    total_pdmg += inv["poison_dmg"]
+                    total_pdeaths += inv["poison_deaths"]
+                    all_invariants_ok = all_invariants_ok and inv["ok"]
+                save_checkpoint_with_meta(st, cdir, meta)
+
             max_rr_p1 = max(max_rr_p1, seed_rr)
             states[(cname, s)] = st
 
@@ -240,34 +243,58 @@ def main() -> None:
             tox = np.asarray(st.toxin_gene, dtype=np.float32)
             grz = alive & (body[:, 1] < 0.25)
             prd = alive & (body[:, 1] > 0.65)
+            n_grz = int(np.sum(grz))
             tox_sub = grz & (tox > 0.5)
             pal_sub = grz & (tox < 0.2)
             if int(np.sum(tox_sub)) >= 4 and int(np.sum(pal_sub)) >= 4:
-                d_hue_tp = _circular_dist_01(_circular_mean_01(body[tox_sub, 3]), _circular_mean_01(body[pal_sub, 3]))
-                d_neu_tp = _circular_dist_01(_circular_mean_01(neutral[tox_sub]), _circular_mean_01(neutral[pal_sub]))
+                d_hue_tp = float(
+                    _circular_dist_01(_circular_mean_01(body[tox_sub, 3]), _circular_mean_01(body[pal_sub, 3]))
+                )
+                d_neu_tp = float(
+                    _circular_dist_01(_circular_mean_01(neutral[tox_sub]), _circular_mean_01(neutral[pal_sub]))
+                )
             else:
-                d_hue_tp, d_neu_tp = -1.0, -1.0
+                d_hue_tp, d_neu_tp = None, None
 
             probe = predator_aposematism_probe(st, cparams, shape, seed=s, max_preds=max_preds)
             s_rows.append(
                 {
                     "seed": s,
+                    "fingerprint": fp,
                     "max_rr": seed_rr,
+                    "min_cell_r": min_r,
+                    "min_corpse_heat": min_ch,
+                    "min_graze_flow": min_gf,
+                    "bite_hits_total": total_bites,
+                    "poison_dmg_total": total_pdmg,
+                    "poison_deaths_total": total_pdeaths,
                     "pop": int(m["pop"]),
-                    "n_grz": int(np.sum(grz)),
+                    "n_grz": n_grz,
                     "n_prd": int(np.sum(prd)),
-                    "grz_toxin_mean": float(m["grz_toxin_mean"]),
-                    "grz_toxin_std": float(m["grz_toxin_std"]),
-                    "hue_toxin_corr": float(m["hue_toxin_corr"]),
-                    "neu_toxin_corr": float(m["neu_toxin_corr"]),
+                    "grz_toxin_mean": float(m["grz_toxin_mean"]) if n_grz > 0 else None,
+                    "grz_toxin_std": float(m["grz_toxin_std"]) if n_grz > 0 else None,
+                    "hue_toxin_corr": float(m["hue_toxin_corr"]) if n_grz >= 4 else None,
+                    "neu_toxin_corr": float(m["neu_toxin_corr"]) if n_grz >= 4 else None,
                     "d_hue_tox_pal": d_hue_tp,
                     "d_neu_tox_pal": d_neu_tp,
                     "pred_probe": probe,
                 }
             )
+
+        def _mean_non_null(key: str) -> float | None:
+            vals = [r[key] for r in s_rows if r[key] is not None]
+            return float(np.mean(vals)) if vals else None
+
         pooled = {
-            k: float(np.mean([r[k] for r in s_rows]))
-            for k in ["pop", "n_grz", "n_prd", "grz_toxin_mean", "grz_toxin_std", "hue_toxin_corr", "neu_toxin_corr"]
+            "pop": float(np.mean([r["pop"] for r in s_rows])),
+            "n_grz": float(np.mean([r["n_grz"] for r in s_rows])),
+            "n_prd": float(np.mean([r["n_prd"] for r in s_rows])),
+            "grz_toxin_mean": _mean_non_null("grz_toxin_mean"),
+            "grz_toxin_std": _mean_non_null("grz_toxin_std"),
+            "hue_toxin_corr": _mean_non_null("hue_toxin_corr"),
+            "neu_toxin_corr": _mean_non_null("neu_toxin_corr"),
+            "d_hue_tox_pal": _mean_non_null("d_hue_tox_pal"),
+            "d_neu_tox_pal": _mean_non_null("d_neu_tox_pal"),
         }
         part1.append({"cond": cname, "pooled": pooled, "seeds": s_rows})
 
@@ -292,8 +319,7 @@ def main() -> None:
     max_rr_p2 = 0.0
     for dname, opp_cond, dparams, gate_zero, mask_hue in duel_specs:
         s_rows = []
-        all_sh = []
-        all_w = 0
+        all_reps = []
         for s in seeds:
             r_rows = []
             for r in range(reps):
@@ -310,38 +336,51 @@ def main() -> None:
                     opp_mask_hue_weights=mask_hue,
                 )
                 max_rr_p2 = max(max_rr_p2, res["abs_rr"])
-                w = 1 if res["n_prdA"] > res["n_prdB"] else 0
-                r_rows.append({"r": r, **res, "w": w})
-                all_sh.append(res["sh_prdA"])
-                all_w += w
+                all_invariants_ok = all_invariants_ok and res["invariants_ok"]
+                rep_entry = {"r": r, **res}
+                r_rows.append(rep_entry)
+                all_reps.append(rep_entry)
+
+            eval_r = [x for x in r_rows if x["sh_prdA"] is not None]
             s_rows.append(
                 {
                     "seed": s,
-                    "mean_sh_sighted": float(np.mean([x["sh_prdA"] for x in r_rows])),
-                    "wins": f"{sum(x['w'] for x in r_rows)}/{reps}",
+                    "n_evaluable": len(eval_r),
+                    "n_not_evaluable": sum(1 for x in r_rows if x["status"] == "not_evaluable"),
+                    "n_double_extinction": sum(1 for x in r_rows if x["status"] == "double_extinction"),
+                    "mean_sh_sighted": float(np.mean([x["sh_prdA"] for x in eval_r])) if eval_r else None,
+                    "wins": f"{sum(1 for x in r_rows if x['status'] == 'win_A')}/{len(r_rows)}",
                     "reps": r_rows,
                 }
             )
+
+        eval_all = [x for x in all_reps if x["sh_prdA"] is not None]
+        n_win_a = sum(1 for x in all_reps if x["status"] == "win_A")
         part2.append(
             {
                 "duel": dname,
-                "pooled_sh_sighted": float(np.mean(all_sh)),
-                "wins": f"{all_w}/{len(all_sh)}",
+                "n_total": len(all_reps),
+                "n_evaluable": len(eval_all),
+                "n_not_evaluable": sum(1 for x in all_reps if x["status"] == "not_evaluable"),
+                "n_double_extinction": sum(1 for x in all_reps if x["status"] == "double_extinction"),
+                "pooled_sh_sighted": float(np.mean([x["sh_prdA"] for x in eval_all])) if eval_all else None,
+                "wins": f"{n_win_a}/{len(all_reps)}",
                 "seeds": s_rows,
             }
         )
 
-    out = _round_dict(
-        {
-            "regime": {"toxin_cost_coeff": t_cost, "toxin_damage_coeff": t_dmg},
-            "devices": [str(d) for d in jax.devices()],
-            "max_abs_rel_res": max(max_rr_p1, max_rr_p2),
-            "part1_max_rr": max_rr_p1,
-            "part2_max_rr": max_rr_p2,
-            "part1": part1,
-            "part2": part2,
-        }
-    )
+    out = {
+        "protocol": protocol,
+        "git_sha": git_sha,
+        "regime": {"toxin_cost_coeff": t_cost, "toxin_damage_coeff": t_dmg},
+        "devices": [str(d) for d in jax.devices()],
+        "invariants_ok": all_invariants_ok,
+        "max_abs_rel_res": max(max_rr_p1, max_rr_p2),
+        "part1_max_rr": max_rr_p1,
+        "part2_max_rr": max_rr_p2,
+        "part1": part1,
+        "part2": part2,
+    }
     args.summary_out.parent.mkdir(parents=True, exist_ok=True)
     args.summary_out.write_text(json.dumps(out, separators=(",", ":")), encoding="utf-8")
     print(json.dumps(out, separators=(",", ":")))

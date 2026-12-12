@@ -420,15 +420,20 @@ def step_world(
         0.0,
     )
 
-    energy = state.energy - total_cost
-    heat_step = jnp.sum(total_cost)
+    avail_total = jnp.maximum(0.0, state.energy + structural_energy(size, params))
+    actual_cost = jnp.where(state.alive, jnp.minimum(avail_total, total_cost), 0.0)
+    starved_by_cost = state.alive & (total_cost > avail_total)
+
+    energy = state.energy - actual_cost
+    heat_step = jnp.sum(actual_cost)
 
     # Grid indices for current tick interactions
     gx = jnp.floor(state.pos[:, 0] / cell_size).astype(jnp.int32) % g
     gy = jnp.floor(state.pos[:, 1] / cell_size).astype(jnp.int32) % g
 
-    # 4. Grazing with exact no-overdraft conservation
+    # 4. Grazing with exact non-negative no-overdraft conservation
     r_grid = state.grid[0]
+    avail_r = jnp.maximum(0.0, r_grid)
     plant_eff = jnp.power(jnp.clip(1.0 - alpha, 0.0, 1.0), params.trophic_tradeoff_gamma)
     raw_graze_req = jnp.where(
         state.alive, params.graze_rate * size * plant_eff * params.dt, 0.0
@@ -436,10 +441,17 @@ def step_world(
     cell_req = jnp.zeros((g, g), dtype=jnp.float32).at[gy, gx].add(raw_graze_req)
     cell_scale = jnp.where(
         cell_req > 1e-12,
-        jnp.minimum(1.0, r_grid / (cell_req * (1.0 + 1e-6))),
+        jnp.minimum(1.0, avail_r / (cell_req * (1.0 + 1e-4))),
         0.0,
     )
-    actual_harvest = raw_graze_req * cell_scale[gy, gx]
+    raw_harvest = raw_graze_req * cell_scale[gy, gx]
+    raw_taken = jnp.zeros((g, g), dtype=jnp.float32).at[gy, gx].add(raw_harvest)
+    over_scale = jnp.where(
+        raw_taken > avail_r,
+        jnp.maximum(0.0, (avail_r * (1.0 - 1e-5)) / jnp.maximum(raw_taken, 1e-12)),
+        1.0,
+    )
+    actual_harvest = raw_harvest * over_scale[gy, gx]
     cell_taken = jnp.zeros((g, g), dtype=jnp.float32).at[gy, gx].add(actual_harvest)
     r_after_graze = r_grid - cell_taken
 
@@ -472,7 +484,7 @@ def step_world(
     avail_victim_e = jnp.maximum(0.0, energy)
     victim_scale = jnp.where(
         incoming_dmg > 1e-12,
-        jnp.minimum(1.0, avail_victim_e / (incoming_dmg * (1.0 + 1e-6))),
+        jnp.minimum(1.0, avail_victim_e / (incoming_dmg * (1.0 + 1e-5))),
         0.0,
     )
     extracted_by_attacker = raw_bite_dmg * victim_scale[target_idx]
@@ -492,14 +504,17 @@ def step_world(
         & (incoming_dmg > 1e-6)
         & ((energy_post_bite <= 1e-4) | (incoming_dmg >= avail_victim_e))
     )
+    avail_corpse_e = jnp.maximum(
+        0.0, (energy_post_bite + structural_energy(size, params)) * (1.0 - 1e-5)
+    )
     meat_pool = jnp.where(
         killed_by_bite,
-        params.kill_meat_fraction * structural_energy(size, params),
+        jnp.minimum(avail_corpse_e, params.kill_meat_fraction * structural_energy(size, params)),
         0.0,
     )
     meat_share = jnp.where(
         has_target & killed_by_bite[target_idx],
-        meat_pool[target_idx] * (extracted_by_attacker / (victim_loss[target_idx] + 1e-8)),
+        meat_pool[target_idx] * (extracted_by_attacker / (victim_loss[target_idx] * (1.0 + 1e-5) + 1e-8)),
         0.0,
     )
     meat_gain = meat_share * pred_eff
@@ -511,20 +526,31 @@ def step_world(
     bite_hit = has_target & ((extracted_by_attacker + meat_share) > 1e-6)
     bite_target_id = jnp.where(bite_hit, state.agent_id[target_idx], jnp.int32(0))
 
-    # Chemical defense poisoning (exact energy dissipation into heat_step)
+    # Chemical defense poisoning (lethal threshold separated from non-negative energy dissipation)
     victim_toxin = jnp.where(
         (params.evolve_toxin == 1) & has_target,
         state.toxin_gene[target_idx],
         0.0,
     )
     raw_poison = params.toxin_damage_coeff * victim_toxin * (extracted_by_attacker + meat_share)
+    killed_by_poison = (
+        state.alive
+        & (params.evolve_toxin == 1)
+        & (raw_poison > 1e-6)
+        & (raw_poison >= jnp.maximum(0.0, energy))
+    )
     actual_poison = jnp.where(
         state.alive,
-        jnp.minimum(jnp.maximum(0.0, energy) + 1.0, raw_poison),
+        jnp.minimum(jnp.maximum(0.0, energy), raw_poison),
         0.0,
     )
     energy = energy - actual_poison
     heat_step = heat_step + jnp.sum(actual_poison)
+
+    # Record pre-death interaction events before slot clearing
+    bite_hits_step = jnp.sum(bite_hit.astype(jnp.int32))
+    poison_dmg_step = jnp.sum(actual_poison)
+    poison_deaths_step = jnp.sum(killed_by_poison.astype(jnp.int32))
 
     # Strict internal energy cap with exact overflow heat dissipation
     e_cap = max_internal_energy(size, params)
@@ -533,7 +559,7 @@ def step_world(
     heat_step = heat_step + jnp.sum(overflow)
 
     # 6. Death & Corpse Recycling (exact algebraic energy closure)
-    dying = state.alive & (killed_by_bite | (energy <= 0.0))
+    dying = state.alive & (killed_by_bite | killed_by_poison | starved_by_cost | (energy <= 0.0))
     alive_after_death = state.alive & (~dying)
 
     dead_pool = energy + (structural_energy(size, params) - eaten_struct)
@@ -552,7 +578,7 @@ def step_world(
     heading_after_death = jnp.where(alive_after_death, heading_next, 0.0)
     bite_target_after_death = jnp.where(alive_after_death, bite_target_id, jnp.int32(0))
 
-    # 7. Asexual Reproduction + Gaussian Mutation (bijective rank pairing, zero collisions)
+    # 7. Asexual Reproduction + Gaussian Mutation (fair randomized rank pairing, zero collisions)
     (
         k_mut_body,
         k_jump,
@@ -562,8 +588,10 @@ def step_world(
         k_mut_mask,
         k_mut_brain,
         k_jitter,
+        k_repro_parent,
+        k_repro_slot,
         k_next,
-    ) = jax.random.split(state.rng_key, 9)
+    ) = jax.random.split(state.rng_key, 11)
     n_params = brain_weights_dim = state.brain_weights.shape[1]
 
     body_noise = jax.random.normal(k_mut_body, (n_max, 4), dtype=jnp.float32)
@@ -640,8 +668,19 @@ def step_world(
     n_dead = jnp.sum(dead_mask.astype(jnp.int32))
     n_actual = jnp.minimum(n_births, n_dead)
 
-    parent_order = jnp.argsort(~repro_mask)
-    slot_order = jnp.argsort(~dead_mask)
+    parent_keys = jnp.where(
+        repro_mask,
+        jax.random.uniform(k_repro_parent, (n_max,), dtype=jnp.float32),
+        jnp.float32(2.0),
+    )
+    slot_keys = jnp.where(
+        dead_mask,
+        jax.random.uniform(k_repro_slot, (n_max,), dtype=jnp.float32),
+        jnp.float32(2.0),
+    )
+    parent_order = jnp.argsort(parent_keys)
+    slot_order = jnp.argsort(slot_keys)
+    repro_contention_step = (n_births > n_dead).astype(jnp.int32)
     rank = jnp.arange(n_max, dtype=jnp.int32)
     valid_pair = rank < n_actual
 
@@ -778,6 +817,7 @@ def step_world(
     energy_residual = total_e_now - next_state.initial_total_energy - cum_solar_next + cum_heat_next
 
     n_alive_start = jnp.maximum(1.0, jnp.sum(state.alive.astype(jnp.float32)))
+    min_corpse_heat_step = jnp.min(jnp.where(dying, corpse_heat, jnp.float32(0.0)))
     stats = StepStats(
         pop=jnp.sum(alive_final.astype(jnp.int32)),
         graze_flow=graze_flow,
@@ -787,6 +827,14 @@ def step_world(
         mean_emit_c1=jnp.sum(c1_emit) / n_alive_start,
         mean_emit_c2=jnp.sum(c2_emit) / n_alive_start,
         energy_residual=energy_residual,
+        bite_hits=bite_hits_step,
+        poison_dmg=poison_dmg_step,
+        poison_deaths=poison_deaths_step,
+        repro_contention=repro_contention_step,
+        min_cell_r=jnp.min(r_next),
+        min_corpse_heat=min_corpse_heat_step,
+        min_graze_flow=graze_flow,
+        max_abs_step_residual=jnp.abs(energy_residual),
     )
     return next_state, stats
 

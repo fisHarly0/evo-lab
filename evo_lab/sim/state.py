@@ -54,6 +54,14 @@ class StepStats(NamedTuple):
     mean_emit_c1: jnp.ndarray
     mean_emit_c2: jnp.ndarray
     energy_residual: jnp.ndarray
+    bite_hits: jnp.ndarray
+    poison_dmg: jnp.ndarray
+    poison_deaths: jnp.ndarray
+    repro_contention: jnp.ndarray
+    min_cell_r: jnp.ndarray
+    min_corpse_heat: jnp.ndarray
+    min_graze_flow: jnp.ndarray
+    max_abs_step_residual: jnp.ndarray
 
 
 def structural_energy(size: jnp.ndarray, params: SimParams) -> jnp.ndarray:

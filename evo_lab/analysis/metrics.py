@@ -163,6 +163,13 @@ def compute_metrics(
         neutral_hue_diversity, neutral_hue_alpha_corr = _circular_hue_stats(neutral_alive, alpha_alive)
         g_mask = alpha_alive < 0.25
         p_mask = alpha_alive > 0.65
+        m_mask = (~g_mask) & (~p_mask)
+        n_grazer = int(np.sum(g_mask))
+        n_predator = int(np.sum(p_mask))
+        n_intermediate = int(np.sum(m_mask))
+        frac_grazer = float(n_grazer / float(pop))
+        frac_predator = float(n_predator / float(pop))
+        frac_intermediate = float(n_intermediate / float(pop))
         grazer_hue_mean = _circular_mean_01(hue_alive[g_mask])
         predator_hue_mean = _circular_mean_01(hue_alive[p_mask])
         hue_species_dist = _circular_dist_01(grazer_hue_mean, predator_hue_mean)
@@ -191,6 +198,11 @@ def compute_metrics(
         frac_ortho_silent = float(np.mean(eff_gates[:, 0] == 0.0))
         frac_chem_silent = float(np.mean(eff_gates[:, 2] == 0.0))
         frac_vis_silent = float(np.mean(eff_gates[:, 3] == 0.0))
+        vis_blind_or_masked = (
+            int(getattr(params, "sensor_blind", 0)) == 1
+            or int(getattr(params, "obs_channel_mask", 0)) in (1, 3)
+        )
+        visible_gate_vis_mean = 0.0 if vis_blind_or_masked else gate_vis_mean
 
         tox_alive = (
             np.asarray(state.toxin_gene, dtype=np.float32)[alive]
@@ -236,6 +248,10 @@ def compute_metrics(
         alpha_gap = 0.0
         frac_grazer = 0.0
         frac_predator = 0.0
+        n_grazer = 0
+        n_predator = 0
+        n_intermediate = 0
+        frac_intermediate = 0.0
         size_mean = 0.0
         size_std = 0.0
         hue_diversity = 0.0
@@ -259,6 +275,7 @@ def compute_metrics(
         frac_ortho_silent = -1.0
         frac_chem_silent = -1.0
         frac_vis_silent = -1.0
+        visible_gate_vis_mean = 0.0
         toxin_mean = -1.0
         grz_toxin_mean = -1.0
         grz_toxin_std = -1.0
@@ -280,6 +297,34 @@ def compute_metrics(
     graze_flow = float(np.sum(np.asarray(chunk_stats.graze_flow)))
     predation_flow = float(np.sum(np.asarray(chunk_stats.predation_flow)))
     predation_ratio = predation_flow / (graze_flow + predation_flow + 1e-8)
+    trophic_bimodal_strict = bool(
+        pop > 0
+        and frac_grazer >= 0.10
+        and frac_predator >= 0.10
+        and frac_intermediate <= 0.15
+        and predation_ratio >= 0.05
+    )
+
+    bite_hits = int(np.sum(np.asarray(chunk_stats.bite_hits))) if hasattr(chunk_stats, "bite_hits") else 0
+    poison_dmg = float(np.sum(np.asarray(chunk_stats.poison_dmg))) if hasattr(chunk_stats, "poison_dmg") else 0.0
+    poison_deaths = int(np.sum(np.asarray(chunk_stats.poison_deaths))) if hasattr(chunk_stats, "poison_deaths") else 0
+    repro_contention_steps = (
+        int(np.sum(np.asarray(chunk_stats.repro_contention)))
+        if hasattr(chunk_stats, "repro_contention")
+        else 0
+    )
+    min_cell_r = float(np.min(np.asarray(chunk_stats.min_cell_r))) if hasattr(chunk_stats, "min_cell_r") else 0.0
+    min_corpse_heat = (
+        float(np.min(np.asarray(chunk_stats.min_corpse_heat))) if hasattr(chunk_stats, "min_corpse_heat") else 0.0
+    )
+    min_graze_flow = (
+        float(np.min(np.asarray(chunk_stats.min_graze_flow))) if hasattr(chunk_stats, "min_graze_flow") else 0.0
+    )
+    max_abs_step_energy_residual = (
+        float(np.max(np.asarray(chunk_stats.max_abs_step_residual)))
+        if hasattr(chunk_stats, "max_abs_step_residual")
+        else abs(energy_residual)
+    )
 
     return {
         "tick": tick,
@@ -296,6 +341,11 @@ def compute_metrics(
         "alpha_gap": alpha_gap,
         "frac_grazer": frac_grazer,
         "frac_predator": frac_predator,
+        "n_grazer": n_grazer,
+        "n_predator": n_predator,
+        "n_intermediate": n_intermediate,
+        "frac_intermediate": frac_intermediate,
+        "trophic_bimodal_strict": trophic_bimodal_strict,
         "size_mean": size_mean,
         "size_std": size_std,
         "hue_diversity": hue_diversity,
@@ -319,6 +369,7 @@ def compute_metrics(
         "frac_ortho_silent": frac_ortho_silent,
         "frac_chem_silent": frac_chem_silent,
         "frac_vis_silent": frac_vis_silent,
+        "visible_gate_vis_mean": visible_gate_vis_mean,
         "toxin_mean": toxin_mean,
         "grz_toxin_mean": grz_toxin_mean,
         "grz_toxin_std": grz_toxin_std,
@@ -330,6 +381,14 @@ def compute_metrics(
         "predation_ratio": predation_ratio,
         "births": int(np.sum(np.asarray(chunk_stats.births))),
         "deaths": int(np.sum(np.asarray(chunk_stats.deaths))),
+        "bite_hits": bite_hits,
+        "poison_dmg": poison_dmg,
+        "poison_deaths": poison_deaths,
+        "repro_contention_steps": repro_contention_steps,
+        "min_cell_r": min_cell_r,
+        "min_corpse_heat": min_corpse_heat,
+        "min_graze_flow": min_graze_flow,
+        "max_abs_step_energy_residual": max_abs_step_energy_residual,
         "mean_emit_c1": float(np.mean(np.asarray(chunk_stats.mean_emit_c1))),
         "mean_emit_c2": float(np.mean(np.asarray(chunk_stats.mean_emit_c2))),
         "mi_c1_resource": _binned_mutual_info(c1_grid, r_grid),

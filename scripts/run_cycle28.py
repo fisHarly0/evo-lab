@@ -1,4 +1,4 @@
-"""Cycle 28 experiment runner: N=5 dead-zone silencing confirmation & 10% ESS."""
+"""Cycle 28 experiment runner [P0-HARDENED INFRASTRUCTURE — PENDING CYCLE 28A DIRECTION-1 REDESIGN]."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from pathlib import Path
 from typing import Any
 
 import jax
-import jax.numpy as jnp
 import numpy as np
 from scipy import stats
 
@@ -17,58 +16,21 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from evo_lab.analysis.diagnostics import (
-    evaluate_visual_counterfactuals,
-    load_checkpoint_as_state,
+from evo_lab.analysis.diagnostics import evaluate_visual_counterfactuals
+from evo_lab.analysis.experiment_utils import (
+    build_shuffled_mixed_state,
+    check_physical_invariants,
+    classify_duel_outcome,
+    get_git_sha,
+    load_verified_checkpoint,
+    make_run_fingerprint,
+    sample_trophic_pool,
+    save_checkpoint_with_meta,
 )
 from evo_lab.analysis.metrics import compute_metrics
 from evo_lab.sim.config import SimParams, WorldShape, make_preset
-from evo_lab.sim.state import WorldState, max_internal_energy
-from evo_lab.sim.world import compute_total_energy, init_world, run_chunk
-
-
-def _save_ckpt(state: WorldState, out_dir: Path) -> None:
-    out_dir.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "alive": np.asarray(state.alive),
-        "agent_id": np.asarray(state.agent_id),
-        "parent_id": np.asarray(state.parent_id),
-        "birth_tick": np.asarray(state.birth_tick),
-        "clade_id": np.asarray(state.clade_id),
-        "pos": np.asarray(state.pos),
-        "vel": np.asarray(state.vel),
-        "heading": np.asarray(state.heading),
-        "energy": np.asarray(state.energy),
-        "body_genes": np.asarray(state.body_genes),
-        "neutral_tag": np.asarray(state.neutral_tag),
-        "sensor_gates": np.asarray(state.sensor_gates),
-        "toxin_gene": np.asarray(state.toxin_gene),
-        "brain_weights": np.asarray(state.brain_weights),
-        "hidden": np.asarray(state.hidden),
-        "last_actions": np.asarray(state.last_actions),
-        "last_bite_target_id": np.asarray(state.last_bite_target_id),
-        "grid": np.asarray(state.grid),
-        "carrying_cap": np.asarray(state.carrying_cap),
-        "tick": np.asarray(state.tick),
-        "next_agent_id": np.asarray(state.next_agent_id),
-        "cum_solar_in": np.asarray(state.cum_solar_in),
-        "cum_solar_comp": np.asarray(state.cum_solar_comp),
-        "cum_heat_out": np.asarray(state.cum_heat_out),
-        "cum_heat_comp": np.asarray(state.cum_heat_comp),
-        "initial_total_energy": np.asarray(state.initial_total_energy),
-    }
-    np.savez_compressed(out_dir / "checkpoint_final.npz", **payload)
-
-
-def _sample_idx(state: WorldState, n: int, rng: np.random.Generator) -> np.ndarray:
-    alive = np.asarray(state.alive, dtype=bool)
-    alpha = np.asarray(state.body_genes, dtype=np.float32)[:, 1]
-    pool = np.flatnonzero(alive & (alpha < 0.25))
-    if pool.size < 2:
-        pool = np.flatnonzero(alive)
-    if pool.size == 0:
-        raise ValueError("Cannot sample agents from extinct state")
-    return rng.choice(pool, size=n, replace=(pool.size < n))
+from evo_lab.sim.state import WorldState
+from evo_lab.sim.world import init_world, run_chunk
 
 
 def _run_pair_duel(
@@ -84,86 +46,95 @@ def _run_pair_duel(
     gate_override_b: float | None = None,
 ) -> dict[str, Any]:
     rng = np.random.default_rng(seed)
-    idx_a = _sample_idx(state_a, n_a, rng)
-    idx_b = _sample_idx(state_b, n_b, rng)
-    total = n_a + n_b
-    n_max = shape.max_agents
-    if total > n_max:
-        raise ValueError(f"Duel pop {total} exceeds max_agents={n_max}")
+    samp_a = sample_trophic_pool(state_a, "grazer", n_a, rng, min_pool=2)
+    samp_b = sample_trophic_pool(state_b, "grazer", n_b, rng, min_pool=2)
+    init_share_a = float(n_a / max(1, n_a + n_b))
+    if not samp_a["ok"] or not samp_b["ok"]:
+        return {
+            "status": "not_evaluable",
+            "reason": f"A:{samp_a['reason']}|B:{samp_b['reason']}",
+            "init_share_a": init_share_a,
+            "nA": None,
+            "nB": None,
+            "shA": None,
+            "win_a": None,
+            "expanded_over_init": None,
+            "pool_a": samp_a["pool_size"],
+            "pool_b": samp_b["pool_size"],
+            "abs_rr": 0.0,
+            "invariants_ok": True,
+        }
 
-    st = init_world(shape, params, seed=seed, init_pop=total)
-    body = np.zeros((n_max, 4), dtype=np.float32)
-    body[:n_a] = np.asarray(state_a.body_genes, dtype=np.float32)[idx_a]
-    body[n_a:total] = np.asarray(state_b.body_genes, dtype=np.float32)[idx_b]
-
-    neutral = np.zeros((n_max,), dtype=np.float32)
-    neutral[:n_a] = np.asarray(state_a.neutral_tag, dtype=np.float32)[idx_a]
-    neutral[n_a:total] = np.asarray(state_b.neutral_tag, dtype=np.float32)[idx_b]
-
-    gates = np.ones((n_max, 4), dtype=np.float32)
-    if gate_override_a is not None:
-        gates[:n_a] = np.float32(gate_override_a)
-    else:
-        gates[:n_a] = np.asarray(state_a.sensor_gates, dtype=np.float32)[idx_a]
-    if gate_override_b is not None:
-        gates[n_a:total] = np.float32(gate_override_b)
-    else:
-        gates[n_a:total] = np.asarray(state_b.sensor_gates, dtype=np.float32)[idx_b]
-
-    tox = np.zeros((n_max,), dtype=np.float32)
-    tox[:n_a] = np.asarray(state_a.toxin_gene, dtype=np.float32)[idx_a]
-    tox[n_a:total] = np.asarray(state_b.toxin_gene, dtype=np.float32)[idx_b]
-
-    weights = np.zeros((n_max, state_a.brain_weights.shape[1]), dtype=np.float32)
-    weights[:n_a] = np.asarray(state_a.brain_weights, dtype=np.float32)[idx_a]
-    weights[n_a:total] = np.asarray(state_b.brain_weights, dtype=np.float32)[idx_b]
-
-    clades = np.zeros((n_max,), dtype=np.int32)
-    clades[:n_a] = 1
-    clades[n_a:total] = 2
-
-    e_init = np.zeros((n_max,), dtype=np.float32)
-    sizes = body[:total, 0]
-    e_init[:total] = 0.65 * np.asarray(max_internal_energy(jnp.asarray(sizes), params), dtype=np.float32)
-
-    st = st._replace(
-        clade_id=jnp.asarray(clades, dtype=jnp.int32),
-        body_genes=jnp.asarray(body, dtype=jnp.float32),
-        neutral_tag=jnp.asarray(neutral, dtype=jnp.float32),
-        sensor_gates=jnp.asarray(gates, dtype=jnp.float32),
-        toxin_gene=jnp.asarray(tox, dtype=jnp.float32),
-        brain_weights=jnp.asarray(weights, dtype=jnp.float32),
-        energy=jnp.asarray(e_init, dtype=jnp.float32),
-        cum_solar_in=jnp.float32(0.0),
-        cum_solar_comp=jnp.float32(0.0),
-        cum_heat_out=jnp.float32(0.0),
-        cum_heat_comp=jnp.float32(0.0),
+    st = build_shuffled_mixed_state(
+        cohorts=[
+            {
+                "clade_label": 1,
+                "state": state_a,
+                "indices": samp_a["indices"],
+                "gate_override": gate_override_a,
+            },
+            {
+                "clade_label": 2,
+                "state": state_b,
+                "indices": samp_b["indices"],
+                "gate_override": gate_override_b,
+            },
+        ],
+        params=params,
+        shape=shape,
+        seed=seed,
     )
-    st = st._replace(initial_total_energy=compute_total_energy(st, params))
-
     st_end, chunk_stats = run_chunk(st, params, shape, ticks)
     m = compute_metrics(st_end, chunk_stats, params, shape.world_size)
+    inv = check_physical_invariants(chunk_stats, m["rel_energy_residual"])
+
     alive_end = np.asarray(st_end.alive, dtype=bool)
     clades_end = np.asarray(st_end.clade_id, dtype=np.int32)
     cnt_a = int(np.sum(alive_end & (clades_end == 1)))
     cnt_b = int(np.sum(alive_end & (clades_end == 2)))
-    sh_a = float(cnt_a / max(1, cnt_a + cnt_b))
+    outcome = classify_duel_outcome(cnt_a, cnt_b, init_share_a)
     return {
+        "status": outcome["status"],
+        "init_share_a": init_share_a,
         "nA": cnt_a,
         "nB": cnt_b,
-        "shA": round(sh_a, 4),
-        "abs_rr": abs(float(m["rel_energy_residual"])),
+        "shA": outcome["share_a"],
+        "win_a": outcome["win_a"],
+        "expanded_over_init": outcome["expanded_over_init"],
+        "pool_a": samp_a["pool_size"],
+        "uniq_a": samp_a["unique_founders"],
+        "pool_b": samp_b["pool_size"],
+        "uniq_b": samp_b["unique_founders"],
+        "abs_rr": inv["abs_rel_residual"],
+        "min_cell_r": inv["min_cell_r"],
+        "min_corpse_heat": inv["min_corpse_heat"],
+        "min_graze_flow": inv["min_graze_flow"],
+        "repro_contention_steps": inv["repro_contention_steps"],
+        "invariants_ok": inv["ok"],
     }
 
 
-def _round_dict(obj: Any) -> Any:
-    if isinstance(obj, float):
-        return round(obj, 4)
-    if isinstance(obj, dict):
-        return {k: _round_dict(v) for k, v in obj.items()}
-    if isinstance(obj, list):
-        return [_round_dict(v) for v in obj]
-    return obj
+def _summarize_duels(all_reps: list[dict[str, Any]]) -> dict[str, Any]:
+    eval_reps = [r for r in all_reps if r["shA"] is not None]
+    n_not_eval = sum(1 for r in all_reps if r["status"] == "not_evaluable")
+    n_dbl_ext = sum(1 for r in all_reps if r["status"] == "double_extinction")
+    n_win_a = sum(1 for r in all_reps if r["status"] == "win_A")
+    n_win_b = sum(1 for r in all_reps if r["status"] == "win_B")
+    n_tie = sum(1 for r in all_reps if r["status"] == "tie")
+    n_exp = sum(1 for r in eval_reps if r["expanded_over_init"])
+    return {
+        "n_total": len(all_reps),
+        "n_evaluable": len(eval_reps),
+        "n_not_evaluable": n_not_eval,
+        "n_double_extinction": n_dbl_ext,
+        "n_win_a": n_win_a,
+        "n_win_b": n_win_b,
+        "n_tie": n_tie,
+        "n_expanded": n_exp,
+        "pooled_shA": float(np.mean([r["shA"] for r in eval_reps])) if eval_reps else None,
+        "win_rate_over_total": f"{n_win_a}/{len(all_reps)}",
+        "exp_rate_over_total": f"{n_exp}/{len(all_reps)}",
+    }
 
 
 def main() -> None:
@@ -172,6 +143,9 @@ def main() -> None:
     parser.add_argument("--summary-out", type=Path, default=Path("/content/c28_summary.json"))
     parser.add_argument("--quick", action="store_true", help="Fast CPU smoke test configuration.")
     args = parser.parse_args()
+
+    protocol = "cycle28_quick" if args.quick else "cycle28_full"
+    git_sha = get_git_sha(ROOT)
 
     if args.quick:
         shape = WorldShape(max_agents=32, grid_size=16, world_size=128.0)
@@ -230,39 +204,63 @@ def main() -> None:
     states: dict[tuple[str, int], WorldState] = {}
     part1: list[dict[str, Any]] = []
     max_rr_p1 = 0.0
+    all_invariants_ok = True
 
     for cname, cparams, _ in conds:
         seed_rows = []
         for s in seeds:
-            cdir = args.out_dir / f"{cname}_s{s}"
+            fp, meta = make_run_fingerprint(cname, cparams, shape, s, init_pop, ticks, protocol, git_sha=git_sha)
+            cdir = args.out_dir / f"{cname}_s{s}_{fp}"
             ckpt = cdir / "checkpoint_final.npz"
             seed_rr = 0.0
+            min_r = float("inf")
+            min_ch = float("inf")
+            min_gf = float("inf")
+            cont_steps = 0
             if ckpt.exists():
-                st = load_checkpoint_as_state(ckpt, shape, cparams)
-                st_tail, st_stats = run_chunk(st, cparams, shape, 1)
-                m = compute_metrics(st_tail, st_stats, cparams, shape.world_size)
-                seed_rr = max(seed_rr, abs(float(m["rel_energy_residual"])))
-                # Re-read exact checkpoint state so diagnostics match tick 50k
-                st = load_checkpoint_as_state(ckpt, shape, cparams)
+                st = load_verified_checkpoint(cdir, shape, cparams, fp)
+                _, st_stats = run_chunk(st, cparams, shape, 1)
                 m = compute_metrics(st, st_stats, cparams, shape.world_size)
+                inv = check_physical_invariants(st_stats, m["rel_energy_residual"])
+                seed_rr = inv["abs_rel_residual"]
+                min_r = inv["min_cell_r"]
+                min_ch = inv["min_corpse_heat"]
+                min_gf = inv["min_graze_flow"]
+                cont_steps = inv["repro_contention_steps"]
+                all_invariants_ok = all_invariants_ok and inv["ok"]
             else:
                 st = init_world(shape, cparams, seed=s, init_pop=init_pop)
                 for _ in range(ticks // chunk):
                     st, chunk_stats = run_chunk(st, cparams, shape, chunk)
                     m = compute_metrics(st, chunk_stats, cparams, shape.world_size)
-                    seed_rr = max(seed_rr, abs(float(m["rel_energy_residual"])))
-                _save_ckpt(st, cdir)
+                    inv = check_physical_invariants(chunk_stats, m["rel_energy_residual"])
+                    seed_rr = max(seed_rr, inv["abs_rel_residual"])
+                    min_r = min(min_r, inv["min_cell_r"])
+                    min_ch = min(min_ch, inv["min_corpse_heat"])
+                    min_gf = min(min_gf, inv["min_graze_flow"])
+                    cont_steps += inv["repro_contention_steps"]
+                    all_invariants_ok = all_invariants_ok and inv["ok"]
+                save_checkpoint_with_meta(st, cdir, meta)
+
             max_rr_p1 = max(max_rr_p1, seed_rr)
             states[(cname, s)] = st
             seed_rows.append(
                 {
                     "seed": s,
+                    "fingerprint": fp,
                     "max_rr": seed_rr,
+                    "min_cell_r": min_r,
+                    "min_corpse_heat": min_ch,
+                    "min_graze_flow": min_gf,
+                    "repro_contention_steps": cont_steps,
                     "pop": int(m["pop"]),
+                    "n_grazer": int(m["n_grazer"]),
+                    "n_predator": int(m["n_predator"]),
                     "g_ortho": float(m["gate_ortho_mean"]),
                     "g_grad": float(m["gate_grad_mean"]),
                     "g_chem": float(m["gate_chem_mean"]),
                     "g_vis": float(m["gate_vis_mean"]),
+                    "visible_g_vis": float(m["visible_gate_vis_mean"]),
                     "f_ortho_sil": float(m["frac_ortho_silent"]),
                     "f_chem_sil": float(m["frac_chem_silent"]),
                     "f_vis_sil": float(m["frac_vis_silent"]),
@@ -296,8 +294,7 @@ def main() -> None:
         _, ov_a = cond_map[ca]
         _, ov_b = cond_map[cb]
         s_rows = []
-        all_sh: list[float] = []
-        all_w = 0
+        all_reps: list[dict[str, Any]] = []
         for s in seeds:
             r_rows = []
             for r in range(reps):
@@ -314,25 +311,17 @@ def main() -> None:
                     gate_override_b=ov_b,
                 )
                 max_rr_p2 = max(max_rr_p2, res["abs_rr"])
-                w = 1 if res["nA"] > res["nB"] else 0
-                r_rows.append({"r": r, "nA": res["nA"], "nB": res["nB"], "shA": res["shA"], "w": w})
-                all_sh.append(res["shA"])
-                all_w += w
-            s_rows.append(
-                {
-                    "seed": s,
-                    "mean_shA": float(np.mean([x["shA"] for x in r_rows])),
-                    "wins": f"{sum(x['w'] for x in r_rows)}/{reps}",
-                    "reps": r_rows,
-                }
-            )
+                all_invariants_ok = all_invariants_ok and res["invariants_ok"]
+                rep_entry = {"r": r, **res}
+                r_rows.append(rep_entry)
+                all_reps.append(rep_entry)
+            s_rows.append({"seed": s, **_summarize_duels(r_rows), "reps": r_rows})
         part2.append(
             {
                 "pair": f"{ca}_vs_{cb}",
                 "sc_mode": sc_mode,
                 "sc": sc_val,
-                "pooled_shA": float(np.mean(all_sh)),
-                "wins": f"{all_w}/{len(all_sh)}",
+                **_summarize_duels(all_reps),
                 "seeds": s_rows,
             }
         )
@@ -350,19 +339,17 @@ def main() -> None:
 
     part3: list[dict[str, Any]] = []
     max_rr_p3 = 0.0
-    for inv, res_name, sc_mode, sc_val in ess_specs:
+    for inv_name, res_name, sc_mode, sc_val in ess_specs:
         dp = duel_base._replace(sense_cost_coeff=sc_val)
-        _, ov_inv = cond_map[inv]
+        _, ov_inv = cond_map[inv_name]
         _, ov_res = cond_map[res_name]
         s_rows = []
-        all_sh = []
-        all_inv_ok = 0
-        all_w = 0
+        all_reps = []
         for s in seeds:
             r_rows = []
             for r in range(reps):
                 res = _run_pair_duel(
-                    states[(inv, s)],
+                    states[(inv_name, s)],
                     states[(res_name, s)],
                     n_inv,
                     n_res,
@@ -374,80 +361,92 @@ def main() -> None:
                     gate_override_b=ov_res,
                 )
                 max_rr_p3 = max(max_rr_p3, res["abs_rr"])
-                inv_ok = 1 if res["shA"] > 0.10 else 0
-                w = 1 if res["nA"] > res["nB"] else 0
-                r_rows.append({"r": r, "nInv": res["nA"], "nRes": res["nB"], "shInv": res["shA"]})
-                all_sh.append(res["shA"])
-                all_inv_ok += inv_ok
-                all_w += w
-            s_rows.append(
-                {
-                    "seed": s,
-                    "mean_sh_inv": float(np.mean([x["shInv"] for x in r_rows])),
-                    "inv_ok": f"{sum(1 for x in r_rows if x['shInv'] > 0.10)}/{reps}",
-                }
-            )
+                all_invariants_ok = all_invariants_ok and res["invariants_ok"]
+                rep_entry = {"r": r, **res}
+                r_rows.append(rep_entry)
+                all_reps.append(rep_entry)
+            s_rows.append({"seed": s, **_summarize_duels(r_rows), "reps": r_rows})
         part3.append(
             {
-                "invader": inv,
+                "invader": inv_name,
                 "resident": res_name,
                 "sc_mode": sc_mode,
                 "sc": sc_val,
-                "pooled_sh_inv": float(np.mean(all_sh)),
-                "invasion_rate": f"{all_inv_ok}/{len(all_sh)}",
-                "win_rate": f"{all_w}/{len(all_sh)}",
+                "init_share_invader": float(n_inv / max(1, n_inv + n_res)),
+                **_summarize_duels(all_reps),
                 "seeds": s_rows,
             }
         )
 
     part4: dict[str, Any] = {"by_cond": {}}
+    probe_keys = [
+        "void_thrust",
+        "delta_thrust_rd",
+        "delta_turn_abs_rd",
+        "size_turn_bias",
+        "hue_opp_bite",
+        "hue_opp_tb",
+    ]
     for cname in ["dz35_cost0010", "fixed_full"]:
         cparams, _ = cond_map[cname]
         rows = []
         for s in seeds:
-            ev = evaluate_visual_counterfactuals(states[(cname, s)], cparams, shape, seed=s, max_per_group=max_probe)
-            g = ev["groups"].get("evolved_grazers", {})
-            rows.append(
-                {
-                    "seed": s,
-                    "void_thrust": g.get("void_baseline", {}).get("thrust", 0.0),
-                    "delta_thrust_rd": g.get("orthokinesis", {}).get("delta_thrust_rich_minus_desert", 0.0),
-                    "delta_turn_abs_rd": g.get("orthokinesis", {}).get("delta_turn_abs_rich_minus_desert", 0.0),
-                    "size_turn_bias": g.get("size_probe", {}).get("smaller_-0.25", {}).get("turn_bias_mean", 0.0),
-                    "hue_opp_bite": g.get("hue_probe", {}).get("rel_sz_-0.25", {}).get("opposite_minus_own_bite", 0.0),
-                    "hue_opp_tb": g.get("hue_probe", {}).get("rel_sz_-0.25", {}).get("opposite_minus_own_turn_bias", 0.0),
-                }
+            ev = evaluate_visual_counterfactuals(
+                states[(cname, s)], cparams, shape, seed=s, max_per_group=max_probe
             )
-        pooled = {
-            k: float(np.mean([r[k] for r in rows]))
-            for k in ["void_thrust", "delta_thrust_rd", "delta_turn_abs_rd", "size_turn_bias", "hue_opp_bite", "hue_opp_tb"]
-        }
-        part4["by_cond"][cname] = {"seeds": rows, "pooled": pooled}
+            g = ev["groups"].get("evolved_grazers")
+            if g is None:
+                rows.append({"seed": s, "grazers_present": False})
+            else:
+                rows.append(
+                    {
+                        "seed": s,
+                        "grazers_present": True,
+                        "n_grazers_probed": int(g["n"]),
+                        "void_thrust": float(g["void_baseline"]["thrust"]),
+                        "delta_thrust_rd": float(g["orthokinesis"]["delta_thrust_rich_minus_desert"]),
+                        "delta_turn_abs_rd": float(g["orthokinesis"]["delta_turn_abs_rich_minus_desert"]),
+                        "size_turn_bias": float(g["size_probe"]["smaller_-0.25"]["turn_bias_mean"]),
+                        "hue_opp_bite": float(g["hue_probe"]["rel_sz_-0.25"]["opposite_minus_own_bite"]),
+                        "hue_opp_tb": float(g["hue_probe"]["rel_sz_-0.25"]["opposite_minus_own_turn_bias"]),
+                    }
+                )
+        present_rows = [r for r in rows if r["grazers_present"]]
+        pooled = (
+            {k: float(np.mean([r[k] for r in present_rows])) for k in probe_keys}
+            if present_rows
+            else {k: None for k in probe_keys}
+        )
+        part4["by_cond"][cname] = {"n_present": len(present_rows), "seeds": rows, "pooled": pooled}
 
-    if len(seeds) >= 2:
+    paired_rows = [
+        (ra, rb)
+        for ra, rb in zip(part4["by_cond"]["dz35_cost0010"]["seeds"], part4["by_cond"]["fixed_full"]["seeds"])
+        if ra["grazers_present"] and rb["grazers_present"]
+    ]
+    if len(paired_rows) >= 2:
         paired_p = {}
-        r_a = part4["by_cond"]["dz35_cost0010"]["seeds"]
-        r_b = part4["by_cond"]["fixed_full"]["seeds"]
-        for k in ["void_thrust", "delta_thrust_rd", "delta_turn_abs_rd", "size_turn_bias", "hue_opp_bite", "hue_opp_tb"]:
-            va = np.array([x[k] for x in r_a], dtype=np.float64)
-            vb = np.array([x[k] for x in r_b], dtype=np.float64)
+        for k in probe_keys:
+            va = np.array([ra[k] for ra, _ in paired_rows], dtype=np.float64)
+            vb = np.array([rb[k] for _, rb in paired_rows], dtype=np.float64)
             pval = float(stats.ttest_rel(va, vb).pvalue) if float(np.std(va - vb)) > 1e-12 else 1.0
             paired_p[k] = pval
         part4["paired_ttest_p"] = paired_p
 
-    out = _round_dict(
-        {
-            "devices": [str(d) for d in jax.devices()],
-            "max_abs_rel_res": max(max_rr_p1, max_rr_p2, max_rr_p3),
-            "part1_max_rr": max_rr_p1,
-            "part2_max_rr": max_rr_p2,
-            "part3_max_rr": max_rr_p3,
-            "part1": part1,
-            "part2": part2,
-            "part3": part3,
-            "part4": part4,
-        }
-    )
+    out = {
+        "protocol": protocol,
+        "git_sha": git_sha,
+        "devices": [str(d) for d in jax.devices()],
+        "invariants_ok": all_invariants_ok,
+        "max_abs_rel_res": max(max_rr_p1, max_rr_p2, max_rr_p3),
+        "part1_max_rr": max_rr_p1,
+        "part2_max_rr": max_rr_p2,
+        "part3_max_rr": max_rr_p3,
+        "part1": part1,
+        "part2": part2,
+        "part3": part3,
+        "part4": part4,
+    }
     args.summary_out.parent.mkdir(parents=True, exist_ok=True)
     args.summary_out.write_text(json.dumps(out, separators=(",", ":")), encoding="utf-8")
     print(json.dumps(out, separators=(",", ":")))

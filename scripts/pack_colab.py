@@ -8,7 +8,7 @@ DIST_DIR = ROOT / "dist"
 OUT_ZIP = DIST_DIR / "evo-lab-colab.zip"
 
 INCLUDE_FILES = ["pyproject.toml", "README.md"]
-INCLUDE_DIRS = ["evo_lab", "notebooks", "tests"]
+INCLUDE_DIRS = ["evo_lab", "notebooks", "scripts", "tests"]
 SKIP_PARTS = {"__pycache__", ".pytest_cache", ".venv", "node_modules", "runs", "viewer", "dist"}
 
 

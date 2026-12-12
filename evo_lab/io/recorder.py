@@ -4,6 +4,8 @@ import json
 import struct
 from pathlib import Path
 from typing import Any
+import jax
+import jax.numpy as jnp
 import numpy as np
 
 from evo_lab.sim.config import SimParams, WorldShape
@@ -176,6 +178,11 @@ class RunRecorder:
             "cum_heat_out": np.asarray(state.cum_heat_out),
             "cum_heat_comp": np.asarray(state.cum_heat_comp),
             "initial_total_energy": np.asarray(state.initial_total_energy),
+            "rng_key": np.asarray(
+                jax.random.key_data(state.rng_key)
+                if hasattr(jax.random, "key_data") and not jnp.issubdtype(state.rng_key.dtype, jnp.integer)
+                else state.rng_key
+            ),
         }
         np.savez_compressed(self.out_dir / filename, **payload)
 

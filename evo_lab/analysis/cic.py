@@ -120,11 +120,13 @@ def _rollout_isolated_agents(
         obs = jnp.where(params.obs_channel_mask == 3, obs * m_orth[None, :], obs)
         obs = jnp.where(params.sensor_blind == 1, obs * m_blind[None, :], obs)
 
+        h_in = jnp.where(params.memoryless_brain == 1, jnp.zeros_like(hidden), hidden)
         actions, hidden_next = jax.vmap(
             lambda o, h, wt: forward_brain(
                 o, h, wt, shape.obs_dim, shape.hidden_dim, shape.act_dim
             )
-        )(obs, hidden, weights)
+        )(obs, h_in, weights)
+        hidden_next = jnp.where(params.memoryless_brain == 1, jnp.zeros_like(hidden_next), hidden_next)
 
         thrust = actions[:, 0]
         turn = actions[:, 1]

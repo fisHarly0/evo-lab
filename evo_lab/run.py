@@ -11,7 +11,19 @@ from evo_lab.analysis.diagnostics import load_checkpoint_for_resume
 from evo_lab.analysis.metrics import compute_metrics
 from evo_lab.io.recorder import RunRecorder
 from evo_lab.sim.config import WorldShape, make_preset
+from evo_lab.sim.state import StepStats
 from evo_lab.sim.world import init_world, run_chunk
+
+
+def _merge_window_stats(window: list[StepStats]) -> StepStats:
+    """Concatenate chunk StepStats across a full metric reporting interval."""
+    fields = window[0]._fields
+    return StepStats(
+        **{
+            k: np.concatenate([np.atleast_1d(np.asarray(getattr(item, k))) for item in window], axis=0)
+            for k in fields
+        }
+    )
 
 
 def parse_args() -> argparse.Namespace:
@@ -71,7 +83,7 @@ def main() -> None:
     init_pop = args.init_pop if args.init_pop is not None else min(128, max(16, args.max_agents // 4))
 
     if args.resume_from is not None:
-        state = load_checkpoint_for_resume(args.resume_from, shape, params, seed=args.seed)
+        state = load_checkpoint_for_resume(args.resume_from, shape, params)
     else:
         state = init_world(shape, params, seed=args.seed, init_pop=init_pop)
     state_gen0 = state
@@ -90,6 +102,7 @@ def main() -> None:
     ticks_done = 0
     t_sim_start = None
     last_metrics = None
+    window_stats: list[StepStats] = []
 
     while ticks_done < args.ticks:
         step_n = min(args.chunk_size, args.ticks - ticks_done)
@@ -101,9 +114,12 @@ def main() -> None:
             print(f"[evo-lab] JIT compiled first chunk ({step_n} ticks) in {compile_sec:.2f}s")
             t_sim_start = time.perf_counter()
         ticks_done += step_n
+        window_stats.append(chunk_stats)
 
         if ticks_done % args.metric_interval == 0 or ticks_done == args.ticks:
-            last_metrics = compute_metrics(state, chunk_stats, params, shape.world_size)
+            merged_stats = _merge_window_stats(window_stats)
+            window_stats = []
+            last_metrics = compute_metrics(state, merged_stats, params, shape.world_size)
             recorder.record_metrics(last_metrics)
 
         if (not args.no_frames) and (ticks_done % args.frame_interval == 0 or ticks_done == args.ticks):

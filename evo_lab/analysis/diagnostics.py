@@ -279,7 +279,11 @@ def load_checkpoint_as_state(
         "cum_heat_out": jnp.float32(float(npz["cum_heat_out"])),
         "cum_heat_comp": jnp.float32(float(npz["cum_heat_comp"])),
         "initial_total_energy": jnp.float32(float(npz["initial_total_energy"])),
-        "rng_key": jrandom.PRNGKey(tick_val),
+        "rng_key": (
+            jnp.asarray(npz["rng_key"], dtype=jnp.uint32)
+            if "rng_key" in npz.files
+            else jrandom.PRNGKey(tick_val)
+        ),
     }
     if hasattr(WorldState, "_fields") and "neutral_tag" in WorldState._fields:
         fields["neutral_tag"] = neutral
@@ -294,21 +298,24 @@ def load_checkpoint_for_resume(
     npz_path: str | Path,
     shape: Any,
     params: Any,
-    seed: int = 0,
+    seed: int | None = None,
+    reset_accounting: bool = True,
 ) -> Any:
-    """Load checkpoint state for clean resumed/ramped evolution with exact reset accounting."""
+    """Load checkpoint state for continuous resume while preserving tick, ages, and phase."""
     import jax.numpy as jnp
     import jax.random as jrandom
     from evo_lab.sim.world import compute_total_energy
 
     st = load_checkpoint_as_state(npz_path, shape, params)
+    if seed is not None:
+        st = st._replace(rng_key=jrandom.PRNGKey(seed))
+    if not reset_accounting:
+        return st
     st = st._replace(
-        tick=jnp.int32(0),
         cum_solar_in=jnp.float32(0.0),
         cum_solar_comp=jnp.float32(0.0),
         cum_heat_out=jnp.float32(0.0),
         cum_heat_comp=jnp.float32(0.0),
-        rng_key=jrandom.PRNGKey(seed),
     )
     return st._replace(initial_total_energy=compute_total_energy(st, params))
 
