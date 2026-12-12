@@ -317,24 +317,30 @@ def compute_metrics(
         and (predator_assim_ratio >= 0.05 if has_pred_assim else predation_ratio >= 0.05)
     )
 
-    bite_hits = int(np.sum(np.asarray(chunk_stats.bite_hits))) if hasattr(chunk_stats, "bite_hits") else 0
+    def _safe_int_sum(arr_like: Any) -> int | None:
+        arr = np.asarray(arr_like)
+        return int(np.sum(arr)) if bool(np.all(np.isfinite(arr))) else None
+
+    bite_hits = _safe_int_sum(chunk_stats.bite_hits) if hasattr(chunk_stats, "bite_hits") else 0
     poison_dmg = float(np.sum(np.asarray(chunk_stats.poison_dmg))) if hasattr(chunk_stats, "poison_dmg") else 0.0
-    poison_deaths = int(np.sum(np.asarray(chunk_stats.poison_deaths))) if hasattr(chunk_stats, "poison_deaths") else 0
+    poison_deaths = _safe_int_sum(chunk_stats.poison_deaths) if hasattr(chunk_stats, "poison_deaths") else 0
     poison_deaths_overlap = (
-        int(np.sum(np.asarray(chunk_stats.poison_deaths_overlap)))
+        _safe_int_sum(chunk_stats.poison_deaths_overlap)
         if hasattr(chunk_stats, "poison_deaths_overlap")
         else 0
     )
     poison_threshold_hits = (
-        int(np.sum(np.asarray(chunk_stats.poison_threshold_hits)))
+        _safe_int_sum(chunk_stats.poison_threshold_hits)
         if hasattr(chunk_stats, "poison_threshold_hits")
         else poison_deaths
     )
     repro_contention_steps = (
-        int(np.sum(np.asarray(chunk_stats.repro_contention)))
+        _safe_int_sum(chunk_stats.repro_contention)
         if hasattr(chunk_stats, "repro_contention")
         else 0
     )
+    births_sum = _safe_int_sum(chunk_stats.births) if hasattr(chunk_stats, "births") else 0
+    deaths_sum = _safe_int_sum(chunk_stats.deaths) if hasattr(chunk_stats, "deaths") else 0
     min_cell_r = float(np.min(np.asarray(chunk_stats.min_cell_r))) if hasattr(chunk_stats, "min_cell_r") else 0.0
     min_corpse_heat = (
         float(np.min(np.asarray(chunk_stats.min_corpse_heat))) if hasattr(chunk_stats, "min_corpse_heat") else 0.0
@@ -405,8 +411,8 @@ def compute_metrics(
         "predator_assim_flow": predator_assim_flow,
         "predator_on_grazer_assim": predator_on_grazer_assim,
         "predator_assim_ratio": predator_assim_ratio,
-        "births": int(np.sum(np.asarray(chunk_stats.births))),
-        "deaths": int(np.sum(np.asarray(chunk_stats.deaths))),
+        "births": births_sum,
+        "deaths": deaths_sum,
         "bite_hits": bite_hits,
         "poison_dmg": poison_dmg,
         "poison_deaths": poison_deaths,

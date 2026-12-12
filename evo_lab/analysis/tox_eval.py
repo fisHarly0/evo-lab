@@ -10,6 +10,7 @@ import numpy as np
 from evo_lab.analysis.diagnostics import _make_base_obs, _probe_batch_actions, _safe_ttest
 from evo_lab.analysis.experiment_utils import (
     check_physical_invariants,
+    compute_state_rel_energy_residual,
     load_verified_checkpoint_bundle,
     make_run_fingerprint,
     save_checkpoint_bundle,
@@ -154,15 +155,22 @@ def run_or_load_tox_seed(
     seed_inv_ok = True
     failed_chunk_start: int | None = None
     failed_chunk_end: int | None = None
+    failed_chunk_end_tick: int | None = None
+    failed_step_offset: int | None = None
     failed_tick: int | None = None
     failed_first_field: str | None = None
     failed_reasons: list[str] = []
+    m: dict[str, Any] = {}
     done = 0
     while done < ticks:
         step_n = min(chunk, ticks - done)
         st, chunk_stats = run_chunk(st, cparams, shape, step_n)
-        m = compute_metrics(st, chunk_stats, cparams, shape.world_size)
-        inv = check_physical_invariants(chunk_stats, m["rel_energy_residual"], init_total_energy=init_e)
+        rel_res = compute_state_rel_energy_residual(st, cparams)
+        inv = check_physical_invariants(
+            chunk_stats, rel_res, init_total_energy=init_e, chunk_start_tick=done
+        )
+        if inv["finite_ok"]:
+            m = compute_metrics(st, chunk_stats, cparams, shape.world_size)
         if inv["abs_rel_residual"] is not None:
             seed_rr = max(seed_rr, float(inv["abs_rel_residual"]))
         if inv["max_abs_step_rel_residual"] is not None:
@@ -188,7 +196,9 @@ def run_or_load_tox_seed(
             seed_inv_ok = False
             failed_chunk_start = done - step_n
             failed_chunk_end = done
-            failed_tick = int(st.tick)
+            failed_chunk_end_tick = int(st.tick)
+            failed_step_offset = inv.get("first_bad_step_offset")
+            failed_tick = inv.get("first_bad_tick")
             failed_first_field = inv.get("first_bad_field")
             failed_reasons = list(inv.get("reasons", []))
             break
@@ -229,8 +239,11 @@ def run_or_load_tox_seed(
         "fingerprint": fp,
         "invariants_ok": seed_inv_ok,
         "status": "valid" if seed_inv_ok else "invalid_invariants",
+        "completed_ticks": done,
         "failed_chunk_start": failed_chunk_start,
         "failed_chunk_end": failed_chunk_end,
+        "failed_chunk_end_tick": failed_chunk_end_tick,
+        "failed_step_offset": failed_step_offset,
         "failed_tick": failed_tick,
         "failed_first_field": failed_first_field,
         "failed_reasons": failed_reasons,
@@ -244,15 +257,15 @@ def run_or_load_tox_seed(
         "poison_deaths_total": total_pdeaths,
         "poison_deaths_overlap_total": total_pdeaths_ov,
         "poison_threshold_hits_total": total_phits,
-        "pop": int(m["pop"]),
+        "pop": int(m["pop"]) if m else int(np.sum(alive)),
         "n_grz": n_grz,
         "n_prd": n_prd,
-        "grz_toxin_mean": float(m["grz_toxin_mean"]) if n_grz > 0 else None,
-        "grz_toxin_std": float(m["grz_toxin_std"]) if n_grz > 0 else None,
+        "grz_toxin_mean": float(m["grz_toxin_mean"]) if (m and n_grz > 0) else None,
+        "grz_toxin_std": float(m["grz_toxin_std"]) if (m and n_grz > 0) else None,
         "frac_palatable": frac_pal,
         "frac_toxic": frac_tox,
-        "hue_toxin_corr": float(m["hue_toxin_corr"]) if n_grz >= 4 else None,
-        "neu_toxin_corr": float(m["neu_toxin_corr"]) if n_grz >= 4 else None,
+        "hue_toxin_corr": float(m["hue_toxin_corr"]) if (m and n_grz >= 4) else None,
+        "neu_toxin_corr": float(m["neu_toxin_corr"]) if (m and n_grz >= 4) else None,
         "d_hue_tox_pal": d_hue_tp,
         "d_neu_tox_pal": d_neu_tp,
         "pred_probe": probe,

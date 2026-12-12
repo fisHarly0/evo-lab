@@ -180,6 +180,14 @@ def _sanitize_json_nonfinite(obj: Any) -> Any:
     return obj
 
 
+def compute_state_rel_energy_residual(state: WorldState, params: SimParams) -> float:
+    """Compute cumulative relative energy residual directly from WorldState without metrics overhead."""
+    total_energy = float(compute_total_energy(state, params))
+    expected_energy = float(state.initial_total_energy) + float(state.cum_solar_in) - float(state.cum_heat_out)
+    energy_residual = total_energy - expected_energy
+    return float(energy_residual / max(float(state.initial_total_energy), 1e-6))
+
+
 def save_checkpoint_bundle(
     state: WorldState,
     out_dir: Path,
@@ -204,6 +212,19 @@ def save_checkpoint_bundle(
         for req_key in ("seed", "fingerprint", "invariants_ok"):
             if req_key not in run_summary:
                 raise ValueError(f"Valid bundle run_summary missing required identity field {req_key!r}")
+        if int(state.tick) != int(meta["ticks"]):
+            raise ValueError(
+                f"Valid bundle state tick mismatch on save: state.tick={int(state.tick)} != meta.ticks={int(meta['ticks'])}"
+            )
+        if "completed_ticks" in run_summary and int(run_summary["completed_ticks"]) != int(state.tick):
+            raise ValueError(
+                f"Valid bundle completed_ticks mismatch on save: completed_ticks={int(run_summary['completed_ticks'])} != state.tick={int(state.tick)}"
+            )
+        traj = run_summary.get("trajectory")
+        if isinstance(traj, list) and len(traj) > 0 and int(traj[-1]["tick"]) != int(state.tick):
+            raise ValueError(
+                f"Valid bundle trajectory last tick mismatch on save: last={int(traj[-1]['tick'])} != state.tick={int(state.tick)}"
+            )
 
     out_dir.mkdir(parents=True, exist_ok=True)
     complete_marker = out_dir / "COMPLETE"
@@ -261,7 +282,9 @@ def _verify_meta_and_ckpt(
         raise ValueError(f"Missing or mismatched ckpt_sha256 in {out_dir}")
 
     st = load_checkpoint_as_state(ckpt_path, shape, params)
-    if "actual_tick" in meta and int(meta["actual_tick"]) != int(st.tick):
+    if "actual_tick" not in meta:
+        raise ValueError(f"Missing mandatory actual_tick in {out_dir}")
+    if int(meta["actual_tick"]) != int(st.tick):
         raise ValueError(
             f"Metadata actual_tick mismatch in {out_dir}: meta.actual_tick={int(meta['actual_tick'])} != state.tick={int(st.tick)}"
         )
@@ -317,7 +340,112 @@ def load_verified_checkpoint_bundle(
         )
     if summary["invariants_ok"] is not True:
         raise ValueError(f"Cached run_summary marked invariants_ok!=True in {out_dir}")
+    if "completed_ticks" in summary and int(summary["completed_ticks"]) != int(expected_ticks):
+        raise ValueError(
+            f"Cached run_summary completed_ticks mismatch in {out_dir}: "
+            f"completed_ticks={int(summary['completed_ticks'])} != expected={int(expected_ticks)}"
+        )
+    traj = summary.get("trajectory")
+    if isinstance(traj, list) and len(traj) > 0 and int(traj[-1]["tick"]) != int(expected_ticks):
+        raise ValueError(
+            f"Cached run_summary trajectory last tick mismatch in {out_dir}: "
+            f"last={int(traj[-1]['tick'])} != expected={int(expected_ticks)}"
+        )
     return st, summary
+
+
+def _tile_without_replacement_indices(
+    pool: np.ndarray,
+    k: int,
+    n_slots: int,
+    rng: np.random.Generator,
+    clades: np.ndarray,
+) -> dict[str, Any]:
+    """Sample k distinct founders without replacement and uniformly tile to n_slots (copies differ by <=1)."""
+    base = np.asarray(rng.choice(pool, size=k, replace=False), dtype=np.int32)
+    q, r = divmod(int(n_slots), int(k))
+    reps = np.full((int(k),), int(q), dtype=np.int32)
+    if r > 0:
+        extra_pos = rng.choice(int(k), size=int(r), replace=False)
+        reps[extra_pos] += 1
+    tiled = np.repeat(base, reps)
+    perm = rng.permutation(int(n_slots))
+    indices = tiled[perm].astype(np.int32)
+    hist_vals, hist_cnts = np.unique(reps, return_counts=True)
+    copy_hist = {str(int(v)): int(c) for v, c in zip(hist_vals, hist_cnts)}
+    eff_n = float((int(n_slots) ** 2) / float(np.sum(reps.astype(np.int64) ** 2)))
+    uniq_founders = int(k)
+    uniq_clades = int(np.unique(clades[base]).size)
+    base_sorted = np.sort(base)
+    return {
+        "pool_size": int(pool.size),
+        "k_founders": int(k),
+        "unique_founders": uniq_founders,
+        "unique_clades": uniq_clades,
+        "copy_hist": copy_hist,
+        "min_copies": int(np.min(reps)),
+        "max_copies": int(np.max(reps)),
+        "clone_rate": float(1.0 - uniq_founders / max(1, int(n_slots))),
+        "effective_founders_n": eff_n,
+        "base_indices": base,
+        "indices": indices,
+        "base_founders_digest": hashlib.sha256(base_sorted.tobytes()).hexdigest()[:12],
+        "founders_digest": hashlib.sha256(indices.tobytes()).hexdigest()[:12],
+    }
+
+
+def sample_balanced_trophic_pair(
+    state_a: WorldState,
+    state_b: WorldState,
+    trophic_mode: str,
+    n_slots: int,
+    rng: np.random.Generator,
+    min_pool: int = 2,
+) -> dict[str, Any]:
+    """Sample k=min(n_slots, pool_A, pool_B) founders without replacement per side and tile uniformly."""
+    alive_a = np.asarray(state_a.alive, dtype=bool)
+    alpha_a = np.asarray(state_a.body_genes, dtype=np.float32)[:, 1]
+    clades_a = np.asarray(state_a.clade_id, dtype=np.int32)
+
+    alive_b = np.asarray(state_b.alive, dtype=bool)
+    alpha_b = np.asarray(state_b.body_genes, dtype=np.float32)[:, 1]
+    clades_b = np.asarray(state_b.clade_id, dtype=np.int32)
+
+    if trophic_mode == "grazer":
+        pool_a = np.flatnonzero(alive_a & (alpha_a < 0.25))
+        pool_b = np.flatnonzero(alive_b & (alpha_b < 0.25))
+    elif trophic_mode == "predator":
+        pool_a = np.flatnonzero(alive_a & (alpha_a > 0.65))
+        pool_b = np.flatnonzero(alive_b & (alpha_b > 0.65))
+    elif trophic_mode == "all":
+        pool_a = np.flatnonzero(alive_a)
+        pool_b = np.flatnonzero(alive_b)
+    else:
+        raise ValueError(f"Unknown trophic_mode: {trophic_mode!r}")
+
+    k = min(int(n_slots), int(pool_a.size), int(pool_b.size))
+    if k < max(1, int(min_pool)):
+        return {
+            "ok": False,
+            "reason": f"insufficient_{trophic_mode}_pool_A={int(pool_a.size)}_B={int(pool_b.size)}",
+            "k_founders": int(k),
+            "pool_a": int(pool_a.size),
+            "pool_b": int(pool_b.size),
+            "a": None,
+            "b": None,
+        }
+
+    side_a = _tile_without_replacement_indices(pool_a, k, int(n_slots), rng, clades_a)
+    side_b = _tile_without_replacement_indices(pool_b, k, int(n_slots), rng, clades_b)
+    return {
+        "ok": True,
+        "reason": "",
+        "k_founders": int(k),
+        "pool_a": int(pool_a.size),
+        "pool_b": int(pool_b.size),
+        "a": side_a,
+        "b": side_b,
+    }
 
 
 def sample_trophic_pool(
@@ -533,26 +661,41 @@ def check_physical_invariants(
     rel_residual: float,
     init_total_energy: float | None = None,
     tol: float = 1e-4,
+    chunk_start_tick: int | None = None,
 ) -> dict[str, Any]:
-    """Validate structured finiteness over ALL StepStats fields, conservation bounds, non-negativity, and dominance."""
+    """Validate structured finiteness, conservation, non-negativity, partition, and earliest bad step."""
     reasons: list[str] = []
-    first_bad_field: str | None = None
+    scalar_bad_field: str | None = None
     arrays: dict[str, np.ndarray] = {}
     all_fields_finite = True
+
+    first_bad_step_offset: int | None = None
+    earliest_step_field: str | None = None
+
+    def _record_bad_mask(mask: np.ndarray, fname: str, reason: str) -> None:
+        nonlocal first_bad_step_offset, earliest_step_field
+        m_1d = np.atleast_1d(np.asarray(mask, dtype=bool))
+        if bool(np.any(m_1d)):
+            if reason not in reasons:
+                reasons.append(reason)
+            idx = int(np.flatnonzero(m_1d)[0])
+            if first_bad_step_offset is None or idx < first_bad_step_offset:
+                first_bad_step_offset = idx
+                earliest_step_field = fname
+
     for f in chunk_stats._fields:
         arr = np.asarray(getattr(chunk_stats, f))
         arrays[f] = arr
-        if not bool(np.all(np.isfinite(arr))):
+        bad_fin = ~np.isfinite(arr)
+        if bool(np.any(bad_fin)):
             all_fields_finite = False
-            if first_bad_field is None:
-                first_bad_field = f
-            reasons.append(f"nonfinite:{f}")
+            _record_bad_mask(bad_fin, f, f"nonfinite:{f}")
 
     rel_f = float(rel_residual)
     rel_fin = bool(math.isfinite(rel_f))
     if not rel_fin:
-        if first_bad_field is None:
-            first_bad_field = "rel_energy_residual"
+        if scalar_bad_field is None:
+            scalar_bad_field = "rel_energy_residual"
         reasons.append("nonfinite:rel_energy_residual")
 
     if init_total_energy is None:
@@ -562,8 +705,8 @@ def check_physical_invariants(
         init_f = float(init_total_energy)
         init_fin = bool(math.isfinite(init_f))
         if not init_fin:
-            if first_bad_field is None:
-                first_bad_field = "init_total_energy"
+            if scalar_bad_field is None:
+                scalar_bad_field = "init_total_energy"
             reasons.append("nonfinite:init_total_energy")
 
     finite_ok = bool(all_fields_finite and rel_fin and init_fin)
@@ -579,10 +722,6 @@ def check_physical_invariants(
     def _safe_float_sum(name: str) -> float | None:
         arr = arrays[name]
         return float(np.sum(arr)) if bool(np.all(np.isfinite(arr))) else None
-
-    def _safe_int_min(name: str) -> int | None:
-        arr = arrays[name]
-        return int(np.min(arr)) if bool(np.all(np.isfinite(arr))) else None
 
     def _safe_int_sum(name: str) -> int | None:
         arr = arrays[name]
@@ -609,15 +748,16 @@ def check_physical_invariants(
     predator_assim_flow = _safe_float_sum("predator_assim_flow")
     predator_on_grazer_assim = _safe_float_sum("predator_on_grazer_assim")
 
-    if rel_fin and abs_rr >= tol:
-        if first_bad_field is None:
-            first_bad_field = "rel_energy_residual"
-        reasons.append(f"abs_rel_residual>={tol}")
-    if step_rel is not None and step_rel >= tol:
-        if first_bad_field is None:
-            first_bad_field = "max_abs_step_residual"
-        reasons.append(f"max_abs_step_rel_residual>={tol}")
+    # Per-step conservation check on max_abs_step_residual
+    arr_msr = arrays["max_abs_step_residual"]
+    fin_msr = np.isfinite(arr_msr)
+    if init_f is not None and init_fin:
+        bad_sr = fin_msr & ((arr_msr / max(init_f, 1e-6)) >= tol)
+    else:
+        bad_sr = fin_msr & (arr_msr >= tol)
+    _record_bad_mask(bad_sr, "max_abs_step_residual", f"max_abs_step_rel_residual>={tol}")
 
+    # Per-step non-negativity on float fields
     for fname in (
         "min_cell_r",
         "min_corpse_heat",
@@ -627,13 +767,15 @@ def check_physical_invariants(
         "predation_flow",
         "predator_assim_flow",
         "predator_on_grazer_assim",
+        "mean_emit_c1",
+        "mean_emit_c2",
+        "max_abs_step_residual",
     ):
-        val = _safe_float_min(fname)
-        if val is not None and val < -1e-9:
-            if first_bad_field is None:
-                first_bad_field = fname
-            reasons.append(f"negative:{fname}")
+        arr = arrays[fname]
+        bad_neg = np.isfinite(arr) & (arr < -1e-9)
+        _record_bad_mask(bad_neg, fname, f"negative:{fname}")
 
+    # Per-step non-negativity on count fields
     for fname in (
         "pop",
         "births",
@@ -644,38 +786,59 @@ def check_physical_invariants(
         "poison_threshold_hits",
         "repro_contention",
     ):
-        val = _safe_int_min(fname)
-        if val is not None and val < 0:
-            if first_bad_field is None:
-                first_bad_field = fname
-            reasons.append(f"negative:{fname}")
+        arr = arrays[fname]
+        bad_neg = np.isfinite(arr) & (arr < 0)
+        _record_bad_mask(bad_neg, fname, f"negative:{fname}")
 
-    if (
-        bool(np.all(np.isfinite(arrays["predator_on_grazer_assim"])))
-        and bool(np.all(np.isfinite(arrays["predator_assim_flow"])))
-        and not bool(np.all(arrays["predator_on_grazer_assim"] <= arrays["predator_assim_flow"] + 1e-5))
-    ):
-        if first_bad_field is None:
-            first_bad_field = "predator_on_grazer_assim"
-        reasons.append("dominance:predator_on_grazer_assim>predator_assim_flow")
+    # Redundant per-step residual consistency: abs(energy_residual) <= max_abs_step_residual + 1e-5
+    arr_er = arrays["energy_residual"]
+    both_er_fin = np.isfinite(arr_er) & fin_msr
+    _record_bad_mask(
+        both_er_fin & (np.abs(arr_er) > arr_msr + 1e-5),
+        "energy_residual",
+        "inconsistent:abs_energy_residual>max_abs_step_residual",
+    )
 
-    if (
-        bool(np.all(np.isfinite(arrays["poison_deaths"])))
-        and bool(np.all(np.isfinite(arrays["poison_deaths_overlap"])))
-        and bool(np.all(np.isfinite(arrays["poison_threshold_hits"])))
-        and not bool(
-            np.all(arrays["poison_deaths"] + arrays["poison_deaths_overlap"] <= arrays["poison_threshold_hits"])
-        )
-    ):
-        if first_bad_field is None:
-            first_bad_field = "poison_deaths"
-        reasons.append("dominance:poison_deaths+overlap>poison_threshold_hits")
+    # Dominance & poison partition consistency
+    arr_pga = arrays["predator_on_grazer_assim"]
+    arr_paf = arrays["predator_assim_flow"]
+    both_pa_fin = np.isfinite(arr_pga) & np.isfinite(arr_paf)
+    _record_bad_mask(
+        both_pa_fin & (arr_pga > arr_paf + 1e-5),
+        "predator_on_grazer_assim",
+        "dominance:predator_on_grazer_assim>predator_assim_flow",
+    )
+
+    arr_pd = arrays["poison_deaths"]
+    arr_pdo = arrays["poison_deaths_overlap"]
+    arr_pth = arrays["poison_threshold_hits"]
+    all_tox_fin = np.isfinite(arr_pd) & np.isfinite(arr_pdo) & np.isfinite(arr_pth)
+    _record_bad_mask(
+        all_tox_fin & ((arr_pd + arr_pdo) != arr_pth),
+        "poison_deaths",
+        "partition:poison_deaths+overlap!=poison_threshold_hits",
+    )
+
+    # Chunk-end cumulative relative residual check
+    if rel_fin and abs_rr >= tol:
+        if scalar_bad_field is None:
+            scalar_bad_field = "rel_energy_residual"
+        reasons.append(f"abs_rel_residual>={tol}")
+
+    first_bad_field = earliest_step_field if earliest_step_field is not None else scalar_bad_field
+    first_bad_tick = (
+        int(chunk_start_tick) + int(first_bad_step_offset) + 1
+        if (chunk_start_tick is not None and first_bad_step_offset is not None)
+        else None
+    )
 
     ok = bool(finite_ok and len(reasons) == 0)
     return {
         "ok": ok,
         "finite_ok": finite_ok,
         "first_bad_field": first_bad_field,
+        "first_bad_step_offset": first_bad_step_offset,
+        "first_bad_tick": first_bad_tick,
         "reasons": reasons,
         "abs_rel_residual": abs_rr if math.isfinite(abs_rr) else None,
         "max_abs_step_residual": max_step_res,

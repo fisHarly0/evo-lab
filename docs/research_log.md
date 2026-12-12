@@ -1453,3 +1453,14 @@ Cycle 24 在 `3` 粒种子 `[1601..1603]` 上看到 `mid_cost0005`（`init=0.5, 
 4. **统计规范、六组预设主对照与 `dryrun` 工程验收模式（修 `R14` 与 `R8`–`R10` 收尾）**：
    - `summarize_seed_level_stats` 在种子间零方差时严格输出 `seed_level_ttest_vs_05_p = null` 与显式原因，不再输出 `1.0`；默认只跑 6 组预设机制主对照（含 `deadzone_gate_vs_continuous_gate_matched` 与 `full_normalized_vs_full_total_rms_matched`），次要对抗通过 `--include-secondary` 可选开启，且 CLI 默认模式收紧为安全的 `--mode quick`；新增 `--mode dryrun`（`1024` 槽正式形状、`2,000` ticks × `3` 种子 + `6` 主对各 `1` 镜像对 × `500` ticks = `72,000` 世界步）作为上 20k `pilot` 前的正式工程预跑验收口。
    - `experiment_utils` 与各实验脚本补全首块物理失败立即 `break` 中止、全部 `StepStats` 畸形非有限输入结构化报错与分项非负/支配边界校验、`meta.actual_tick` 与 `run_summary.json` 身份交叉核对，以及 `freeze_brain=1` 审计和 `--toxin-damage nan` 参数防御。
+
+### 六、T4 Dryrun 工程验收与 Cycle 28A-v3（Pilot 前配平抽样与边界加固）
+
+`main @ 148cb3d` 在 Colab Tesla T4（`cuda:0`, `JAX 0.11.1`）完成 `72,000` 步工程验收（`dryrun`，`wall = 339.41s`，`code_digest = 931612ef20fded74`，`invariants_ok = True`，`max |rel_res| = 6.21×10⁻⁷`，`18/18` 主镜像对完整）。工程验收确认两项高优先级约束：其一，`2,000` 步时 `24/27` 演化池少于 `64` 名食草者（`[20, 70]`），旧有整批有放回抽样导致 `18/18` 镜像对受不对称复制与多样性突变（`63 -> 40.37` vs `64 -> 64`）混杂；其二，同整数种子 `2201` 在本地 CPU（`JAX 0.12.1`）与 T4 GPU（`JAX 0.11.1`）于第 500 步起轨迹分化，需在同台 T4 上核验确定性并严禁跨后端混池。据此完成 **Cycle 28A-v3** 三项前置加固并继续冻结 `pilot` / `full` / Arc B 直至复审放行：
+
+1. **配平无放回建场与可选无克隆敏感性**：`experiment_utils.sample_balanced_trophic_pair` 对每对严格取 `k = min(64, pool_A, pool_B)` 名不重复创始人分别均匀平铺至 `64v64`（同侧复用次差至多 `1`、`clone_rate` 与有效创始人数 `effective_founders_n` 双边精确配平），仅当 `k < 2` 时标为 `not_evaluable`；`run_cycle28a.py` 另提供 `--include-noclone-sensitivity` 在 `k < 64` 时以同一批 `k` 名创始人加跑无复制 `k vs k` 敏感性对照而不混入主 `seed_level_mean_shA`。
+2. **三项异常与存档边界闭环**：
+   - 将 `compute_state_rel_energy_residual` 与 `check_physical_invariants(..., chunk_start_tick=done)` 前置于 `compute_metrics`，同步修复 `metrics.py` `_safe_int_sum`，防止畸形计数数组提前抛出未捕获类型异常；
+   - `check_physical_invariants` 逐字段追踪全 Chunk **最早异常步下标与世界步 `first_bad_tick`**，区分实际坏步与块末 `failed_chunk_end_tick`，并补全 `mean_emit_c1/2` / `max_abs_step_residual` 非负、`abs(energy_residual) <= max_abs_step_residual + 1e-5` 及 `(poison_deaths + poison_deaths_overlap) == poison_threshold_hits` 分划检查；
+   - 强制 `meta.json` 必须包含 `actual_tick` 并与 `state.tick`、`meta.ticks`、`run_summary.completed_ticks` 及末条轨迹 `tick` 一致；将 `train_code_digest` / `train_protocol` 与评估脚本指纹解耦，支持先存终态后复用。
+3. **新增同环境确定性校验入口**：新增 `scripts/check_t4_determinism.py`，在正式 `pilot` 前对 `deadzone_gate` 与 `continuous_gate_matched`（种子 `2201`）各复跑 `500` 步核验同设备状态摘要与能量逐位一致。

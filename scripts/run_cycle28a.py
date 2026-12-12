@@ -31,11 +31,12 @@ from evo_lab.analysis.experiment_utils import (
     calibrate_obs_group_scales,
     check_physical_invariants,
     classify_duel_outcome,
+    compute_state_rel_energy_residual,
     get_code_digest,
     get_git_sha,
     load_verified_checkpoint_bundle,
     make_run_fingerprint,
-    sample_trophic_pool,
+    sample_balanced_trophic_pair,
     save_checkpoint_bundle,
     summarize_duels_strict,
     summarize_seed_level_stats,
@@ -144,29 +145,45 @@ def prepare_mirrored_duel_pair(
     sample_seed: int,
     perm_seed: int,
     world_seed: int,
+    include_noclone_sensitivity: bool = False,
 ) -> dict[str, Any]:
-    """Sample cohorts once and construct strictly mirrored forward/reverse initial arena states."""
+    """Sample balanced k=min(n, poolA, poolB) founders once and construct strictly mirrored states."""
+    if int(n_a) != int(n_b):
+        raise ValueError(f"Balanced mirrored duel requires n_a == n_b, got {n_a} vs {n_b}")
+    n_slots = int(n_a)
     rng = np.random.default_rng(sample_seed)
-    samp_a = sample_trophic_pool(state_a, "grazer", n_a, rng, min_pool=2)
-    samp_b = sample_trophic_pool(state_b, "grazer", n_b, rng, min_pool=2)
-    init_share_a = float(n_a / max(1, n_a + n_b))
-    if not samp_a["ok"] or not samp_b["ok"]:
+    bal = sample_balanced_trophic_pair(state_a, state_b, "grazer", n_slots, rng, min_pool=2)
+    init_share_a = 0.5
+    if not bal["ok"]:
         return {
             "ok": False,
-            "reason": f"A:{samp_a['reason']}|B:{samp_b['reason']}",
+            "reason": bal["reason"],
             "init_share_a": init_share_a,
-            "pool_a": samp_a["pool_size"],
-            "pool_b": samp_b["pool_size"],
-            "uniq_a": samp_a["unique_founders"],
-            "uniq_b": samp_b["unique_founders"],
-            "clone_rate_a": samp_a["clone_rate"],
-            "clone_rate_b": samp_b["clone_rate"],
+            "k_founders": bal["k_founders"],
+            "pool_a": bal["pool_a"],
+            "pool_b": bal["pool_b"],
+            "uniq_a": 0,
+            "uniq_b": 0,
+            "unique_clades_a": 0,
+            "unique_clades_b": 0,
+            "copy_hist_a": {},
+            "copy_hist_b": {},
+            "max_copies_a": 0,
+            "max_copies_b": 0,
+            "clone_rate_a": 1.0,
+            "clone_rate_b": 1.0,
+            "effective_founders_n_a": 0.0,
+            "effective_founders_n_b": 0.0,
+            "base_founders_digest_a": None,
+            "base_founders_digest_b": None,
             "founders_digest_a": None,
             "founders_digest_b": None,
         }
 
-    idx_a = samp_a["indices"]
-    idx_b = samp_b["indices"]
+    sa = bal["a"]
+    sb = bal["b"]
+    idx_a = sa["indices"]
+    idx_b = sb["indices"]
     w_a = bake_effective_sensory_weights(
         np.asarray(state_a.brain_weights, dtype=np.float32)[idx_a],
         np.asarray(state_a.sensor_gates, dtype=np.float32)[idx_a],
@@ -200,20 +217,70 @@ def prepare_mirrored_duel_pair(
         perm_seed=perm_seed,
         world_seed=world_seed,
     )
-    return {
+
+    out: dict[str, Any] = {
         "ok": True,
         "init_share_a": init_share_a,
-        "pool_a": samp_a["pool_size"],
-        "pool_b": samp_b["pool_size"],
-        "uniq_a": samp_a["unique_founders"],
-        "uniq_b": samp_b["unique_founders"],
-        "clone_rate_a": samp_a["clone_rate"],
-        "clone_rate_b": samp_b["clone_rate"],
-        "founders_digest_a": _indices_digest(idx_a),
-        "founders_digest_b": _indices_digest(idx_b),
+        "k_founders": int(bal["k_founders"]),
+        "pool_a": sa["pool_size"],
+        "pool_b": sb["pool_size"],
+        "uniq_a": sa["unique_founders"],
+        "uniq_b": sb["unique_founders"],
+        "unique_clades_a": sa["unique_clades"],
+        "unique_clades_b": sb["unique_clades"],
+        "copy_hist_a": sa["copy_hist"],
+        "copy_hist_b": sb["copy_hist"],
+        "max_copies_a": sa["max_copies"],
+        "max_copies_b": sb["max_copies"],
+        "clone_rate_a": sa["clone_rate"],
+        "clone_rate_b": sb["clone_rate"],
+        "effective_founders_n_a": sa["effective_founders_n"],
+        "effective_founders_n_b": sb["effective_founders_n"],
+        "base_founders_digest_a": sa["base_founders_digest"],
+        "base_founders_digest_b": sb["base_founders_digest"],
+        "founders_digest_a": sa["founders_digest"],
+        "founders_digest_b": sb["founders_digest"],
         "st_fwd": st_fwd,
         "st_rev": st_rev,
     }
+
+    if include_noclone_sensitivity and int(bal["k_founders"]) < n_slots:
+        bidx_a = sa["base_indices"]
+        bidx_b = sb["base_indices"]
+        bw_a = bake_effective_sensory_weights(
+            np.asarray(state_a.brain_weights, dtype=np.float32)[bidx_a],
+            np.asarray(state_a.sensor_gates, dtype=np.float32)[bidx_a],
+            params_a,
+            obs_dim=shape.obs_dim,
+            hidden_dim=shape.hidden_dim,
+        )
+        bw_b = bake_effective_sensory_weights(
+            np.asarray(state_b.brain_weights, dtype=np.float32)[bidx_b],
+            np.asarray(state_b.sensor_gates, dtype=np.float32)[bidx_b],
+            params_b,
+            obs_dim=shape.obs_dim,
+            hidden_dim=shape.hidden_dim,
+        )
+        nc_a = {"clade_label": 1, "state": state_a, "indices": bidx_a, "gate_override": 1.0, "weights_override": bw_a}
+        nc_b = {"clade_label": 2, "state": state_b, "indices": bidx_b, "gate_override": 1.0, "weights_override": bw_b}
+        nc_perm = int(perm_seed) + 2
+        out["nc_st_fwd"] = build_shuffled_mixed_state(
+            cohorts=[nc_a, nc_b],
+            params=duel_params,
+            shape=shape,
+            seed=sample_seed,
+            perm_seed=nc_perm,
+            world_seed=world_seed,
+        )
+        out["nc_st_rev"] = build_shuffled_mixed_state(
+            cohorts=[nc_b, nc_a],
+            params=duel_params,
+            shape=shape,
+            seed=sample_seed,
+            perm_seed=nc_perm,
+            world_seed=world_seed,
+        )
+    return out
 
 
 def _run_arena_state(
@@ -227,8 +294,10 @@ def _run_arena_state(
 ) -> dict[str, Any]:
     init_e = float(st.initial_total_energy)
     st_end, chunk_stats = run_chunk(st, duel_params, shape, ticks)
-    m = compute_metrics(st_end, chunk_stats, duel_params, shape.world_size)
-    inv = check_physical_invariants(chunk_stats, m["rel_energy_residual"], init_total_energy=init_e)
+    rel_res = compute_state_rel_energy_residual(st_end, duel_params)
+    inv = check_physical_invariants(
+        chunk_stats, rel_res, init_total_energy=init_e, chunk_start_tick=0
+    )
 
     alive_end = np.asarray(st_end.alive, dtype=bool)
     clades_end = np.asarray(st_end.clade_id, dtype=np.int32)
@@ -255,12 +324,19 @@ def _run_arena_state(
         "shA": sh_a,
         "win_a": win_a,
         "expanded_over_init": exp_init,
+        "k_founders": pair_meta["k_founders"],
         "pool_a": pair_meta["pool_a"],
         "uniq_a": pair_meta["uniq_a"],
+        "max_copies_a": pair_meta["max_copies_a"],
         "clone_rate_a": pair_meta["clone_rate_a"],
+        "effective_founders_n_a": pair_meta["effective_founders_n_a"],
         "pool_b": pair_meta["pool_b"],
         "uniq_b": pair_meta["uniq_b"],
+        "max_copies_b": pair_meta["max_copies_b"],
         "clone_rate_b": pair_meta["clone_rate_b"],
+        "effective_founders_n_b": pair_meta["effective_founders_n_b"],
+        "base_founders_digest_a": pair_meta["base_founders_digest_a"],
+        "base_founders_digest_b": pair_meta["base_founders_digest_b"],
         "founders_digest_a": pair_meta["founders_digest_a"],
         "founders_digest_b": pair_meta["founders_digest_b"],
         "abs_rr": inv["abs_rel_residual"],
@@ -270,6 +346,8 @@ def _run_arena_state(
         "min_graze_flow": inv["min_graze_flow"],
         "invariants_ok": inv["ok"],
         "first_bad_field": inv.get("first_bad_field"),
+        "first_bad_step_offset": inv.get("first_bad_step_offset"),
+        "first_bad_tick": inv.get("first_bad_tick"),
     }
 
 
@@ -285,12 +363,24 @@ def _run_mirrored_duel_pair(
     ticks: int,
     seed: int,
     pair_idx: int,
+    include_noclone_sensitivity: bool = False,
 ) -> dict[str, Any]:
     sample_seed = int(seed) * 1000 + int(pair_idx) * 10 + 1
     perm_seed = int(seed) * 1000 + int(pair_idx) * 10 + 2
     world_seed = int(seed) * 1000 + int(pair_idx) * 10 + 3
     prep = prepare_mirrored_duel_pair(
-        state_a, params_a, state_b, params_b, n_a, n_b, duel_params, shape, sample_seed, perm_seed, world_seed
+        state_a,
+        params_a,
+        state_b,
+        params_b,
+        n_a,
+        n_b,
+        duel_params,
+        shape,
+        sample_seed,
+        perm_seed,
+        world_seed,
+        include_noclone_sensitivity=include_noclone_sensitivity,
     )
     if not prep["ok"]:
         stub = {
@@ -302,6 +392,7 @@ def _run_mirrored_duel_pair(
             "shA": None,
             "win_a": None,
             "expanded_over_init": None,
+            "k_founders": prep["k_founders"],
             "pool_a": prep["pool_a"],
             "pool_b": prep["pool_b"],
             "uniq_a": prep["uniq_a"],
@@ -319,6 +410,7 @@ def _run_mirrored_duel_pair(
             "world_seed": world_seed,
             "pair_status": "not_evaluable",
             "pair_mean_shA": None,
+            "k_founders": prep["k_founders"],
             "pool_a": prep["pool_a"],
             "pool_b": prep["pool_b"],
             "founders_digest_a": None,
@@ -352,22 +444,67 @@ def _run_mirrored_duel_pair(
         pair_status = "partial_pair"
         pair_mean = None
 
-    return {
+    pair_out: dict[str, Any] = {
         "pair_idx": pair_idx,
         "sample_seed": sample_seed,
         "perm_seed": perm_seed,
         "world_seed": world_seed,
         "pair_status": pair_status,
         "pair_mean_shA": pair_mean,
+        "k_founders": prep["k_founders"],
         "pool_a": prep["pool_a"],
         "pool_b": prep["pool_b"],
         "uniq_a": prep["uniq_a"],
         "uniq_b": prep["uniq_b"],
+        "unique_clades_a": prep["unique_clades_a"],
+        "unique_clades_b": prep["unique_clades_b"],
+        "copy_hist_a": prep["copy_hist_a"],
+        "copy_hist_b": prep["copy_hist_b"],
+        "max_copies_a": prep["max_copies_a"],
+        "max_copies_b": prep["max_copies_b"],
+        "clone_rate_a": prep["clone_rate_a"],
+        "clone_rate_b": prep["clone_rate_b"],
+        "effective_founders_n_a": prep["effective_founders_n_a"],
+        "effective_founders_n_b": prep["effective_founders_n_b"],
+        "base_founders_digest_a": prep["base_founders_digest_a"],
+        "base_founders_digest_b": prep["base_founders_digest_b"],
         "founders_digest_a": prep["founders_digest_a"],
         "founders_digest_b": prep["founders_digest_b"],
         "fwd": fwd,
         "rev": rev,
     }
+    if "nc_st_fwd" in prep and "nc_st_rev" in prep:
+        nc_meta = {
+            **prep,
+            "max_copies_a": 1,
+            "max_copies_b": 1,
+            "clone_rate_a": 0.0,
+            "clone_rate_b": 0.0,
+            "effective_founders_n_a": float(prep["k_founders"]),
+            "effective_founders_n_b": float(prep["k_founders"]),
+        }
+        nc_f = _run_arena_state(
+            prep["nc_st_fwd"], duel_params, shape, ticks, 0.5, flip_order=False, pair_meta=nc_meta
+        )
+        nc_r = _run_arena_state(
+            prep["nc_st_rev"], duel_params, shape, ticks, 0.5, flip_order=True, pair_meta=nc_meta
+        )
+        nc_ok = (
+            nc_f["invariants_ok"] is True
+            and nc_r["invariants_ok"] is True
+            and nc_f["status"] in valid_st
+            and nc_r["status"] in valid_st
+            and nc_f["shA"] is not None
+            and nc_r["shA"] is not None
+        )
+        pair_out["noclone_sensitivity"] = {
+            "k_founders": prep["k_founders"],
+            "pair_status": "complete_pair" if nc_ok else "incomplete",
+            "pair_mean_shA": float(0.5 * (nc_f["shA"] + nc_r["shA"])) if nc_ok else None,
+            "fwd": nc_f,
+            "rev": nc_r,
+        }
+    return pair_out
 
 
 def main() -> None:
@@ -379,14 +516,21 @@ def main() -> None:
         action="store_true",
         help="Also run secondary *_vs_blind and *_vs_full_raw comparisons.",
     )
-    parser.add_argument("--out-dir", type=Path, default=Path("/content/c28a_v2_ckpt"))
-    parser.add_argument("--summary-out", type=Path, default=Path("/content/c28a_v2_summary.json"))
+    parser.add_argument(
+        "--include-noclone-sensitivity",
+        action="store_true",
+        help="For pairs with k_founders < n_duel, also run k-vs-k zero-clone sensitivity arenas.",
+    )
+    parser.add_argument("--out-dir", type=Path, default=Path("/content/c28a_v3_ckpt"))
+    parser.add_argument("--summary-out", type=Path, default=Path("/content/c28a_v3_summary.json"))
     args = parser.parse_args()
 
     mode = "quick" if args.quick else args.mode
-    protocol = f"cycle28a_v2_{mode}"
+    train_protocol = f"cycle28a_train_{mode}"
+    eval_protocol = f"cycle28a_v3_{mode}"
     git_sha = get_git_sha(ROOT)
-    code_digest = get_code_digest(ROOT, extra_paths=[Path(__file__)])
+    train_code_digest = get_code_digest(ROOT)
+    eval_code_digest = get_code_digest(ROOT, extra_paths=[Path(__file__)])
 
     if mode == "quick":
         shape = WorldShape(max_agents=32, grid_size=16, world_size=128.0)
@@ -454,7 +598,15 @@ def main() -> None:
         seed_rows = []
         for s in seeds:
             fp, meta = make_run_fingerprint(
-                cname, cparams, shape, s, init_pop, ticks, protocol, git_sha=git_sha, code_digest=code_digest
+                cname,
+                cparams,
+                shape,
+                s,
+                init_pop,
+                ticks,
+                train_protocol,
+                git_sha=git_sha,
+                code_digest=train_code_digest,
             )
             cdir = args.out_dir / f"{cname}_s{s}_{fp}"
             if (cdir / "COMPLETE").is_file():
@@ -471,6 +623,8 @@ def main() -> None:
                 seed_inv_ok = True
                 failed_chunk_start: int | None = None
                 failed_chunk_end: int | None = None
+                failed_chunk_end_tick: int | None = None
+                failed_step_offset: int | None = None
                 failed_tick: int | None = None
                 failed_first_field: str | None = None
                 failed_reasons: list[str] = []
@@ -480,10 +634,12 @@ def main() -> None:
                 while done < ticks:
                     step_n = min(chunk, ticks - done)
                     st, chunk_stats = run_chunk(st, cparams, shape, step_n)
-                    m = compute_metrics(st, chunk_stats, cparams, shape.world_size)
+                    rel_res = compute_state_rel_energy_residual(st, cparams)
                     inv = check_physical_invariants(
-                        chunk_stats, m["rel_energy_residual"], init_total_energy=init_e
+                        chunk_stats, rel_res, init_total_energy=init_e, chunk_start_tick=done
                     )
+                    if inv["finite_ok"]:
+                        m = compute_metrics(st, chunk_stats, cparams, shape.world_size)
                     if inv["abs_rel_residual"] is not None:
                         seed_rr = max(seed_rr, float(inv["abs_rel_residual"]))
                     if inv["max_abs_step_rel_residual"] is not None:
@@ -497,7 +653,7 @@ def main() -> None:
                     if inv["repro_contention_steps"] is not None:
                         cont_steps += int(inv["repro_contention_steps"])
 
-                    if inv["ok"] and int(m.get("pop", 0)) > 0:
+                    if inv["ok"] and m and int(m.get("pop", 0)) > 0:
                         chunk_mech = audit_treatment_mechanics(
                             shape, cparams, state=st, diag_seed=s * 100000 + done + step_n
                         )
@@ -512,9 +668,9 @@ def main() -> None:
                     trajectory.append(
                         {
                             "tick": int(st.tick),
-                            "pop": int(m.get("pop", 0)),
-                            "n_grazer": int(m.get("n_grazer", 0)),
-                            "n_predator": int(m.get("n_predator", 0)),
+                            "pop": int(m["pop"]) if m else int(np.sum(np.asarray(st.alive, dtype=bool))),
+                            "n_grazer": int(m["n_grazer"]) if m else 0,
+                            "n_predator": int(m["n_predator"]) if m else 0,
                             "rms_xW": chunk_rms,
                             "hidden_sat_frac": chunk_sat,
                             "eff_gate_vis_mean": float(m["gate_vis_mean"]) if m else None,
@@ -529,12 +685,14 @@ def main() -> None:
                         seed_inv_ok = False
                         failed_chunk_start = done - step_n
                         failed_chunk_end = done
-                        failed_tick = int(st.tick)
+                        failed_chunk_end_tick = int(st.tick)
+                        failed_step_offset = inv.get("first_bad_step_offset")
+                        failed_tick = inv.get("first_bad_tick")
                         failed_first_field = inv.get("first_bad_field")
                         failed_reasons = list(inv.get("reasons", []))
                         print(
                             f"[ABORT] {cname} seed={s} chunk=[{failed_chunk_start},{failed_chunk_end}] "
-                            f"field={failed_first_field} reasons={failed_reasons}",
+                            f"bad_tick={failed_tick} field={failed_first_field} reasons={failed_reasons}",
                             file=sys.stderr,
                         )
                         break
@@ -547,6 +705,8 @@ def main() -> None:
                     "completed_ticks": done,
                     "failed_chunk_start": failed_chunk_start,
                     "failed_chunk_end": failed_chunk_end,
+                    "failed_chunk_end_tick": failed_chunk_end_tick,
+                    "failed_step_offset": failed_step_offset,
                     "failed_tick": failed_tick,
                     "failed_first_field": failed_first_field,
                     "failed_reasons": failed_reasons,
@@ -650,6 +810,7 @@ def main() -> None:
                         duel_ticks,
                         seed=s,
                         pair_idx=p_idx,
+                        include_noclone_sensitivity=bool(args.include_noclone_sensitivity),
                     )
 
                 for side_key in ("fwd", "rev"):
@@ -748,6 +909,7 @@ def main() -> None:
                         "invariants_ok": True,
                         "n_grazers_probed": int(g["n"]),
                         "n_grazers_mechanics": int(mech_grz["n_alive"]),
+                        "probed_grazer_indices_digest": _indices_digest(probed_grz_idx),
                         "n_alive_mechanics": int(mech_all["n_alive"]),
                         "void_thrust": float(g["void_baseline"]["thrust"]),
                         "delta_thrust_rd": float(g["orthokinesis"]["delta_thrust_rich_minus_desert"]),
@@ -774,9 +936,11 @@ def main() -> None:
     probe_elapsed_sec = float(time.perf_counter() - t_probe_start)
 
     out = {
-        "protocol": protocol,
+        "protocol": eval_protocol,
+        "train_protocol": train_protocol,
         "git_sha": git_sha,
-        "code_digest": code_digest,
+        "train_code_digest": train_code_digest,
+        "code_digest": eval_code_digest,
         "devices": [str(d) for d in jax.devices()],
         "invariants_ok": all_invariants_ok,
         "max_abs_rel_res": max([max_rr_p1, *rr_p2_list]),

@@ -24,16 +24,18 @@ from evo_lab.analysis.experiment_utils import (
     load_verified_checkpoint,
     load_verified_checkpoint_bundle,
     make_run_fingerprint,
+    sample_balanced_trophic_pair,
     save_checkpoint_bundle,
     save_checkpoint_with_meta,
     summarize_duels_strict,
     summarize_seed_level_stats,
 )
+from evo_lab.analysis.metrics import compute_metrics
 from evo_lab.sim.brain import forward_brain
 from evo_lab.sim.config import WorldShape, make_preset
 from evo_lab.sim.state import StepStats
 from evo_lab.sim.world import compute_state_observations, init_world, step_world
-from scripts import run_cycle28a, run_cycle30
+from scripts import check_t4_determinism, run_cycle28a, run_cycle30
 
 
 def _base_valid_stats() -> StepStats:
@@ -70,12 +72,13 @@ def test_r8_failed_seed_and_duel_strictly_excluded(tmp_path: Path, monkeypatch) 
     assert s_bad["pooled_shA"] is None
     assert s_bad["wins_over_evaluable"] is None
 
-    # End-to-end fault injection into Cycle 28A first seed: must abort after chunk 1 & NEVER enter duels/probes
-    orig_check = run_cycle28a.check_physical_invariants
+    # End-to-end malformed float NaN at step index 2 (tick 3) of count field bite_hits in full_raw chunk 1:
+    # must NOT crash compute_metrics, must abort after chunk 1 with failed_tick==3, and stay excluded from duels/probes
     orig_run_chunk = run_cycle28a.run_chunk
-    called = {"check": 0, "first_seed_chunks": 0}
+    called = {"first_seed_chunks": 0, "injected": False}
 
-    def _count_chunk(st, params, shape, steps):
+    def _inject_chunk(st, params, shape, steps):
+        st_out, cstats = orig_run_chunk(st, params, shape, steps)
         is_full_raw_train = (
             int(params.evolve_sensor_gates) == 0
             and int(params.freeze_brain) == 0
@@ -86,17 +89,17 @@ def test_r8_failed_seed_and_duel_strictly_excluded(tmp_path: Path, monkeypatch) 
         )
         if is_full_raw_train:
             called["first_seed_chunks"] += 1
-        return orig_run_chunk(st, params, shape, steps)
+            if not called["injected"]:
+                called["injected"] = True
+                bh = np.asarray(cstats.bite_hits, dtype=np.float32).copy()
+                bh[2] = np.nan
+                cstats = cstats._replace(bite_hits=bh)
+                # Also verify compute_metrics itself safely returns None instead of throwing ValueError
+                m_safe = compute_metrics(st_out, cstats, params, shape.world_size)
+                assert m_safe["bite_hits"] is None
+        return st_out, cstats
 
-    def _inject_fail(chunk_stats, rel_residual, init_total_energy=None, tol=1e-4):
-        res = orig_check(chunk_stats, rel_residual, init_total_energy=init_total_energy, tol=tol)
-        called["check"] += 1
-        if called["check"] == 1:
-            res = {**res, "ok": False, "first_bad_field": "injected_test_spike", "reasons": ["injected"]}
-        return res
-
-    monkeypatch.setattr(run_cycle28a, "run_chunk", _count_chunk)
-    monkeypatch.setattr(run_cycle28a, "check_physical_invariants", _inject_fail)
+    monkeypatch.setattr(run_cycle28a, "run_chunk", _inject_chunk)
     out_dir = tmp_path / "r8_ckpt"
     summary_out = tmp_path / "r8_summary.json"
     monkeypatch.setattr(
@@ -115,7 +118,10 @@ def test_r8_failed_seed_and_duel_strictly_excluded(tmp_path: Path, monkeypatch) 
     assert s0["completed_ticks"] == 20
     assert s0["failed_chunk_start"] == 0
     assert s0["failed_chunk_end"] == 20
-    assert s0["failed_first_field"] == "injected_test_spike"
+    assert s0["failed_chunk_end_tick"] == 20
+    assert s0["failed_step_offset"] == 2
+    assert s0["failed_tick"] == 3
+    assert s0["failed_first_field"] == "bite_hits"
     assert len(s0["trajectory"]) == 1
     for pair_name in ("full_low_gain_vs_full_raw", "full_mutation_matched_vs_full_raw"):
         p_row = [p for p in data["part2"] if p["pair"] == pair_name][0]
@@ -139,7 +145,14 @@ def test_r9_all_stepstats_fields_finite_and_nonneg_poison() -> None:
             assert res["finite_ok"] is False
             assert res["first_bad_field"] == field_name
 
-    for neg_field in ("poison_dmg", "predation_flow", "predator_on_grazer_assim", "predator_assim_flow"):
+    for neg_field in (
+        "poison_dmg",
+        "predation_flow",
+        "predator_on_grazer_assim",
+        "predator_assim_flow",
+        "mean_emit_c1",
+        "max_abs_step_residual",
+    ):
         bad_neg = st._replace(**{neg_field: jnp.array([-1.0])})
         res = check_physical_invariants(bad_neg, 0.0, init_total_energy=100.0)
         assert res["ok"] is False
@@ -152,6 +165,29 @@ def test_r9_all_stepstats_fields_finite_and_nonneg_poison() -> None:
     assert res_dom["ok"] is False
     assert res_dom["first_bad_field"] == "predator_on_grazer_assim"
 
+    bad_er = st._replace(energy_residual=jnp.array([0.5]), max_abs_step_residual=jnp.array([0.0]))
+    res_er = check_physical_invariants(bad_er, 0.0, init_total_energy=100.0)
+    assert res_er["ok"] is False
+    assert res_er["first_bad_field"] == "energy_residual"
+
+    bad_tox_part = st._replace(
+        poison_threshold_hits=jnp.array([2]),
+        poison_deaths=jnp.array([1]),
+        poison_deaths_overlap=jnp.array([0]),
+    )
+    assert check_physical_invariants(bad_tox_part, 0.0, init_total_energy=100.0)["ok"] is False
+
+    # Multi-step chunk: isolate earliest bad step offset=2 -> first_bad_tick=3
+    multi = StepStats(**{f: jnp.repeat(getattr(st, f), 5) for f in st._fields})
+    emit_arr = np.zeros((5,), dtype=np.float32)
+    emit_arr[2] = -0.25
+    multi_bad = multi._replace(mean_emit_c1=jnp.asarray(emit_arr))
+    res_m = check_physical_invariants(multi_bad, 0.0, init_total_energy=100.0, chunk_start_tick=0)
+    assert res_m["ok"] is False
+    assert res_m["first_bad_field"] == "mean_emit_c1"
+    assert res_m["first_bad_step_offset"] == 2
+    assert res_m["first_bad_tick"] == 3
+
 
 def test_r10_mandatory_hashes_and_shared_code_digest(tmp_path: Path) -> None:
     import hashlib
@@ -162,21 +198,59 @@ def test_r10_mandatory_hashes_and_shared_code_digest(tmp_path: Path) -> None:
     fp, meta = make_run_fingerprint("test", params, shape, 5, 8, 0, "r10_test")
     cdir = tmp_path / "r10"
     save_checkpoint_with_meta(st, cdir, meta)
-    save_checkpoint_bundle(st, cdir, meta, {"seed": 5, "fingerprint": fp, "invariants_ok": True}, invariants_ok=True)
+    save_checkpoint_bundle(
+        st,
+        cdir,
+        meta,
+        {"seed": 5, "fingerprint": fp, "invariants_ok": True, "completed_ticks": 0, "trajectory": [{"tick": 0}]},
+        invariants_ok=True,
+    )
 
-    # Mismatched summary seed on save must be rejected
+    # Mismatched summary seed, state.tick, completed_ticks, or trajectory tick on save must be rejected
     with pytest.raises(ValueError, match="Summary seed mismatch"):
         save_checkpoint_bundle(
             st, tmp_path / "r10_bad_save", meta, {"seed": 88, "fingerprint": fp, "invariants_ok": True}, invariants_ok=True
         )
+    with pytest.raises(ValueError, match="completed_ticks mismatch"):
+        save_checkpoint_bundle(
+            st,
+            tmp_path / "r10_bad_ct",
+            meta,
+            {"seed": 5, "fingerprint": fp, "invariants_ok": True, "completed_ticks": 88},
+            invariants_ok=True,
+        )
+    with pytest.raises(ValueError, match="state tick mismatch"):
+        save_checkpoint_bundle(
+            st._replace(tick=jnp.int32(3)),
+            tmp_path / "r10_bad_st",
+            meta,
+            {"seed": 5, "fingerprint": fp, "invariants_ok": True},
+            invariants_ok=True,
+        )
 
-    # Tampered actual_tick (0 -> 42) in meta.json must be rejected
+    # Deleting OR tampering actual_tick in meta.json must be rejected
     meta_orig = json.loads((cdir / "meta.json").read_text(encoding="utf-8"))
+    meta_no_tick = {**meta_orig}
+    meta_no_tick.pop("actual_tick", None)
+    (cdir / "meta.json").write_text(json.dumps(meta_no_tick), encoding="utf-8")
+    with pytest.raises(ValueError, match="actual_tick"):
+        load_verified_checkpoint(cdir, shape, params, fp)
     meta_bad_tick = {**meta_orig, "actual_tick": 42}
     (cdir / "meta.json").write_text(json.dumps(meta_bad_tick), encoding="utf-8")
     with pytest.raises(ValueError, match="actual_tick"):
         load_verified_checkpoint(cdir, shape, params, fp)
     (cdir / "meta.json").write_text(json.dumps(meta_orig), encoding="utf-8")
+
+    # Summary with tampered completed_ticks (even if summary_sha256 matches) must be rejected on bundle load
+    bad_ct_path = cdir / "run_summary.json"
+    bad_ct_text = json.dumps(
+        {"seed": 5, "fingerprint": fp, "invariants_ok": True, "completed_ticks": 88}, separators=(",", ":")
+    )
+    bad_ct_path.write_text(bad_ct_text, encoding="utf-8")
+    bad_ct_sha = hashlib.sha256(bad_ct_text.encode("utf-8")).hexdigest()
+    (cdir / "meta.json").write_text(json.dumps({**meta_orig, "summary_sha256": bad_ct_sha}), encoding="utf-8")
+    with pytest.raises(ValueError, match="completed_ticks mismatch"):
+        load_verified_checkpoint_bundle(cdir, shape, params, fp, expected_ticks=0)
 
     # Summary with mismatched seed even if summary_sha256 matches must be rejected on bundle load
     bad_sum_path = cdir / "run_summary.json"
@@ -217,6 +291,16 @@ def test_r10_mandatory_hashes_and_shared_code_digest(tmp_path: Path) -> None:
     d30_after = get_code_digest(fake_root, extra_paths=[fake_c30])
     assert d29_after != d29_before
     assert d30_after != d30_before
+
+    # Decoupled training digest ignores changes isolated to scripts/run_cycle28a.py
+    fake_28a = fake_root / "scripts" / "run_cycle28a.py"
+    c28a_src = (ROOT / "scripts" / "run_cycle28a.py").read_text(encoding="utf-8")
+    fake_28a.write_text(c28a_src, encoding="utf-8")
+    train_d_before = get_code_digest(fake_root)
+    eval_d_before = get_code_digest(fake_root, extra_paths=[fake_28a])
+    fake_28a.write_text(c28a_src + "\n# eval-only tweak\n", encoding="utf-8")
+    assert get_code_digest(fake_root) == train_d_before
+    assert get_code_digest(fake_root, extra_paths=[fake_28a]) != eval_d_before
 
 
 def test_p02_low_energy_5e7_poison_death_attribution() -> None:
@@ -408,6 +492,51 @@ def test_r11_true_mirrored_duel_pair_exact_swap() -> None:
     tag_rev_b = np.sort(np.asarray(st_rev.neutral_tag)[:n_tot][c_rev == 2])
     np.testing.assert_array_equal(tag_fwd_a, tag_rev_a)
     np.testing.assert_array_equal(tag_fwd_b, tag_rev_b)
+
+    # Balanced founder sampling across unequal pools (63 vs 64, 20 vs 70, 2 vs 64, 1 vs 64 not_evaluable)
+    for na, nb in ((63, 64), (20, 70), (64, 64), (2, 64), (1, 64)):
+        sa_sub = st_a._replace(alive=jnp.zeros((256,), dtype=jnp.bool_).at[:na].set(True))
+        sb_sub = st_b._replace(alive=jnp.zeros((256,), dtype=jnp.bool_).at[:nb].set(True))
+        bal = sample_balanced_trophic_pair(sa_sub, sb_sub, "grazer", 64, np.random.default_rng(77), min_pool=2)
+        k_exp = min(64, na, nb)
+        if k_exp < 2:
+            assert bal["ok"] is False
+        else:
+            assert bal["ok"] is True
+            assert bal["k_founders"] == k_exp
+            assert bal["a"]["unique_founders"] == k_exp
+            assert bal["b"]["unique_founders"] == k_exp
+            assert bal["a"]["max_copies"] - bal["a"]["min_copies"] <= 1
+            assert bal["b"]["max_copies"] - bal["b"]["min_copies"] <= 1
+            assert bal["a"]["effective_founders_n"] == pytest.approx(bal["b"]["effective_founders_n"], rel=1e-9)
+
+    # Zero-clone sensitivity branch on small pools (20 vs 70 -> k=20 founders, no tiling)
+    st_a_sm = st_a._replace(alive=jnp.zeros((256,), dtype=jnp.bool_).at[:20].set(True))
+    st_b_lg = st_b._replace(alive=jnp.zeros((256,), dtype=jnp.bool_).at[:70].set(True))
+    prep_nc = run_cycle28a.prepare_mirrored_duel_pair(
+        st_a_sm,
+        params,
+        st_b_lg,
+        params,
+        n_a=64,
+        n_b=64,
+        duel_params=params._replace(freeze_brain=1),
+        shape=shape,
+        sample_seed=2201001,
+        perm_seed=2201002,
+        world_seed=2201003,
+        include_noclone_sensitivity=True,
+    )
+    assert prep_nc["k_founders"] == 20
+    assert int(np.sum(np.asarray(prep_nc["nc_st_fwd"].alive))) == 40
+    assert int(np.sum(np.asarray(prep_nc["nc_st_rev"].alive))) == 40
+
+
+def test_t4_determinism_script_quick() -> None:
+    out = check_t4_determinism.run_determinism_check(quick=True)
+    assert out["determinism_ok"] is True
+    assert out["conditions"]["deadzone_gate"]["determinism_ok"] is True
+    assert out["conditions"]["continuous_gate_matched"]["determinism_ok"] is True
 
 
 def test_r14_zero_variance_seed_ttest_returns_null_not_one_and_c30_nan(monkeypatch) -> None:
