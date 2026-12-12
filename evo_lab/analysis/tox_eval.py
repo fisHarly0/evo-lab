@@ -152,24 +152,46 @@ def run_or_load_tox_seed(
     total_pdeaths_ov = 0
     total_phits = 0
     seed_inv_ok = True
+    failed_chunk_start: int | None = None
+    failed_chunk_end: int | None = None
+    failed_tick: int | None = None
+    failed_first_field: str | None = None
+    failed_reasons: list[str] = []
     done = 0
     while done < ticks:
         step_n = min(chunk, ticks - done)
         st, chunk_stats = run_chunk(st, cparams, shape, step_n)
         m = compute_metrics(st, chunk_stats, cparams, shape.world_size)
         inv = check_physical_invariants(chunk_stats, m["rel_energy_residual"], init_total_energy=init_e)
-        seed_rr = max(seed_rr, inv["abs_rel_residual"])
-        seed_step_rel_rr = max(seed_step_rel_rr, inv["max_abs_step_rel_residual"])
-        min_r = min(min_r, inv["min_cell_r"])
-        min_ch = min(min_ch, inv["min_corpse_heat"])
-        min_gf = min(min_gf, inv["min_graze_flow"])
-        total_bites += inv["bite_hits"]
-        total_pdmg += inv["poison_dmg"]
-        total_pdeaths += inv["poison_deaths"]
-        total_pdeaths_ov += inv["poison_deaths_overlap"]
-        total_phits += inv["poison_threshold_hits"]
-        seed_inv_ok = seed_inv_ok and inv["ok"]
+        if inv["abs_rel_residual"] is not None:
+            seed_rr = max(seed_rr, float(inv["abs_rel_residual"]))
+        if inv["max_abs_step_rel_residual"] is not None:
+            seed_step_rel_rr = max(seed_step_rel_rr, float(inv["max_abs_step_rel_residual"]))
+        if inv["min_cell_r"] is not None:
+            min_r = min(min_r, float(inv["min_cell_r"]))
+        if inv["min_corpse_heat"] is not None:
+            min_ch = min(min_ch, float(inv["min_corpse_heat"]))
+        if inv["min_graze_flow"] is not None:
+            min_gf = min(min_gf, float(inv["min_graze_flow"]))
+        if inv["bite_hits"] is not None:
+            total_bites += int(inv["bite_hits"])
+        if inv["poison_dmg"] is not None:
+            total_pdmg += float(inv["poison_dmg"])
+        if inv["poison_deaths"] is not None:
+            total_pdeaths += int(inv["poison_deaths"])
+        if inv["poison_deaths_overlap"] is not None:
+            total_pdeaths_ov += int(inv["poison_deaths_overlap"])
+        if inv["poison_threshold_hits"] is not None:
+            total_phits += int(inv["poison_threshold_hits"])
         done += step_n
+        if not inv["ok"]:
+            seed_inv_ok = False
+            failed_chunk_start = done - step_n
+            failed_chunk_end = done
+            failed_tick = int(st.tick)
+            failed_first_field = inv.get("first_bad_field")
+            failed_reasons = list(inv.get("reasons", []))
+            break
 
     alive = np.asarray(st.alive, dtype=bool)
     body = np.asarray(st.body_genes, dtype=np.float32)
@@ -207,11 +229,16 @@ def run_or_load_tox_seed(
         "fingerprint": fp,
         "invariants_ok": seed_inv_ok,
         "status": "valid" if seed_inv_ok else "invalid_invariants",
+        "failed_chunk_start": failed_chunk_start,
+        "failed_chunk_end": failed_chunk_end,
+        "failed_tick": failed_tick,
+        "failed_first_field": failed_first_field,
+        "failed_reasons": failed_reasons,
         "max_rr": seed_rr,
         "max_step_rel_rr": seed_step_rel_rr,
-        "min_cell_r": min_r,
-        "min_corpse_heat": min_ch,
-        "min_graze_flow": min_gf,
+        "min_cell_r": min_r if min_r != float("inf") else None,
+        "min_corpse_heat": min_ch if min_ch != float("inf") else None,
+        "min_graze_flow": min_gf if min_gf != float("inf") else None,
         "bite_hits_total": total_bites,
         "poison_dmg_total": total_pdmg,
         "poison_deaths_total": total_pdeaths,

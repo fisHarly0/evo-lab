@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,7 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import numpy as np
+from scipy import stats
 
 from evo_lab.analysis.diagnostics import load_checkpoint_as_state
 from evo_lab.sim.brain import forward_brain
@@ -164,6 +166,20 @@ def save_checkpoint_with_meta(state: WorldState, out_dir: Path, meta: dict[str, 
     (out_dir / "meta.json").write_text(json.dumps(meta_out, sort_keys=True, indent=2), encoding="utf-8")
 
 
+def _sanitize_json_nonfinite(obj: Any) -> Any:
+    """Recursively replace NaN/Inf floats with None for strict JSON output on failed diagnostics."""
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, (np.floating,)):
+        val = float(obj)
+        return val if math.isfinite(val) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json_nonfinite(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json_nonfinite(v) for v in obj]
+    return obj
+
+
 def save_checkpoint_bundle(
     state: WorldState,
     out_dir: Path,
@@ -172,6 +188,23 @@ def save_checkpoint_bundle(
     invariants_ok: bool,
 ) -> None:
     """Atomically persist final state, exact run summary, hashes, and COMPLETE marker iff valid."""
+    if "seed" in run_summary and int(run_summary["seed"]) != int(meta["seed"]):
+        raise ValueError(
+            f"Summary seed mismatch on save: summary={run_summary['seed']} != meta={meta['seed']}"
+        )
+    if "fingerprint" in run_summary and run_summary["fingerprint"] != meta["fingerprint"]:
+        raise ValueError(
+            f"Summary fingerprint mismatch on save: summary={run_summary['fingerprint']!r} != meta={meta['fingerprint']!r}"
+        )
+    if "invariants_ok" in run_summary and bool(run_summary["invariants_ok"]) != bool(invariants_ok):
+        raise ValueError(
+            f"Summary invariants_ok mismatch on save: summary={run_summary['invariants_ok']!r} != {bool(invariants_ok)!r}"
+        )
+    if invariants_ok:
+        for req_key in ("seed", "fingerprint", "invariants_ok"):
+            if req_key not in run_summary:
+                raise ValueError(f"Valid bundle run_summary missing required identity field {req_key!r}")
+
     out_dir.mkdir(parents=True, exist_ok=True)
     complete_marker = out_dir / "COMPLETE"
     if complete_marker.exists():
@@ -179,8 +212,10 @@ def save_checkpoint_bundle(
 
     ckpt_path = out_dir / "checkpoint_final.npz"
     summary_path = out_dir / "run_summary.json"
+    summary_payload = run_summary if invariants_ok else _sanitize_json_nonfinite(run_summary)
+    summary_text = json.dumps(summary_payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
     ckpt_sha = _write_ckpt_npz(state, ckpt_path)
-    summary_path.write_text(json.dumps(run_summary, sort_keys=True, separators=(",", ":")), encoding="utf-8")
+    summary_path.write_text(summary_text, encoding="utf-8")
     summary_sha = _sha256_file(summary_path)
 
     meta_out = {
@@ -226,6 +261,10 @@ def _verify_meta_and_ckpt(
         raise ValueError(f"Missing or mismatched ckpt_sha256 in {out_dir}")
 
     st = load_checkpoint_as_state(ckpt_path, shape, params)
+    if "actual_tick" in meta and int(meta["actual_tick"]) != int(st.tick):
+        raise ValueError(
+            f"Metadata actual_tick mismatch in {out_dir}: meta.actual_tick={int(meta['actual_tick'])} != state.tick={int(st.tick)}"
+        )
     target_ticks = int(expected_ticks) if expected_ticks is not None else int(meta["ticks"])
     if int(st.tick) != target_ticks:
         raise ValueError(
@@ -265,6 +304,19 @@ def load_verified_checkpoint_bundle(
     if not summary_sha or _sha256_file(summary_path) != summary_sha:
         raise ValueError(f"Missing or mismatched summary_sha256 in {out_dir}")
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    for req_key in ("seed", "fingerprint", "invariants_ok"):
+        if req_key not in summary:
+            raise ValueError(f"Cached run_summary missing identity field {req_key!r} in {out_dir}")
+    if int(summary["seed"]) != int(meta["seed"]):
+        raise ValueError(
+            f"Cached run_summary seed mismatch in {out_dir}: summary={summary['seed']} != meta={meta['seed']}"
+        )
+    if summary["fingerprint"] != meta["fingerprint"]:
+        raise ValueError(
+            f"Cached run_summary fingerprint mismatch in {out_dir}: summary={summary['fingerprint']!r} != meta={meta['fingerprint']!r}"
+        )
+    if summary["invariants_ok"] is not True:
+        raise ValueError(f"Cached run_summary marked invariants_ok!=True in {out_dir}")
     return st, summary
 
 
@@ -398,10 +450,12 @@ def build_shuffled_mixed_state(
     params: SimParams,
     shape: WorldShape,
     seed: int,
+    perm_seed: int | None = None,
+    world_seed: int | None = None,
 ) -> WorldState:
-    """Assemble multi-cohort arena WorldState with uniformly shuffled initial slot indices."""
+    """Assemble multi-cohort arena WorldState with decoupled permutation and world RNG streams."""
     n_max = shape.max_agents
-    rng = np.random.default_rng(seed)
+    rng = np.random.default_rng(seed if perm_seed is None else perm_seed)
 
     body_list = []
     neu_list = []
@@ -453,7 +507,7 @@ def build_shuffled_mixed_state(
     clade_all = np.zeros((n_max,), dtype=np.int32)
     clade_all[:total] = np.concatenate(clade_list, axis=0)[perm]
 
-    st = init_world(shape, params, seed=seed, init_pop=total)
+    st = init_world(shape, params, seed=(seed if world_seed is None else world_seed), init_pop=total)
     e_init = np.zeros((n_max,), dtype=np.float32)
     e_init[:total] = 0.65 * np.asarray(
         max_internal_energy(jnp.asarray(body_all[:total, 0]), params), dtype=np.float32
@@ -480,47 +534,150 @@ def check_physical_invariants(
     init_total_energy: float | None = None,
     tol: float = 1e-4,
 ) -> dict[str, Any]:
-    """Validate finiteness over ALL StepStats fields, conservation bounds, and non-negativity."""
-    all_fields_finite = all(
-        bool(np.all(np.isfinite(np.asarray(getattr(chunk_stats, f))))) for f in chunk_stats._fields
-    )
-    rel_fin = bool(np.isfinite(float(rel_residual)))
-    init_fin = True if init_total_energy is None else bool(np.isfinite(float(init_total_energy)))
+    """Validate structured finiteness over ALL StepStats fields, conservation bounds, non-negativity, and dominance."""
+    reasons: list[str] = []
+    first_bad_field: str | None = None
+    arrays: dict[str, np.ndarray] = {}
+    all_fields_finite = True
+    for f in chunk_stats._fields:
+        arr = np.asarray(getattr(chunk_stats, f))
+        arrays[f] = arr
+        if not bool(np.all(np.isfinite(arr))):
+            all_fields_finite = False
+            if first_bad_field is None:
+                first_bad_field = f
+            reasons.append(f"nonfinite:{f}")
+
+    rel_f = float(rel_residual)
+    rel_fin = bool(math.isfinite(rel_f))
+    if not rel_fin:
+        if first_bad_field is None:
+            first_bad_field = "rel_energy_residual"
+        reasons.append("nonfinite:rel_energy_residual")
+
+    if init_total_energy is None:
+        init_fin = True
+        init_f = None
+    else:
+        init_f = float(init_total_energy)
+        init_fin = bool(math.isfinite(init_f))
+        if not init_fin:
+            if first_bad_field is None:
+                first_bad_field = "init_total_energy"
+            reasons.append("nonfinite:init_total_energy")
+
     finite_ok = bool(all_fields_finite and rel_fin and init_fin)
 
-    abs_rr = abs(float(rel_residual)) if rel_fin else float("inf")
-    min_cell_r = float(np.min(np.asarray(chunk_stats.min_cell_r)))
-    min_corpse_heat = float(np.min(np.asarray(chunk_stats.min_corpse_heat)))
-    min_graze_flow = float(np.min(np.asarray(chunk_stats.min_graze_flow)))
-    min_poison_dmg = float(np.min(np.asarray(chunk_stats.poison_dmg)))
-    max_step_res = float(np.max(np.asarray(chunk_stats.max_abs_step_residual)))
+    def _safe_float_min(name: str) -> float | None:
+        arr = arrays[name]
+        return float(np.min(arr)) if bool(np.all(np.isfinite(arr))) else None
+
+    def _safe_float_max(name: str) -> float | None:
+        arr = arrays[name]
+        return float(np.max(arr)) if bool(np.all(np.isfinite(arr))) else None
+
+    def _safe_float_sum(name: str) -> float | None:
+        arr = arrays[name]
+        return float(np.sum(arr)) if bool(np.all(np.isfinite(arr))) else None
+
+    def _safe_int_min(name: str) -> int | None:
+        arr = arrays[name]
+        return int(np.min(arr)) if bool(np.all(np.isfinite(arr))) else None
+
+    def _safe_int_sum(name: str) -> int | None:
+        arr = arrays[name]
+        return int(np.sum(arr)) if bool(np.all(np.isfinite(arr))) else None
+
+    abs_rr = abs(rel_f) if rel_fin else float("inf")
+    min_cell_r = _safe_float_min("min_cell_r")
+    min_corpse_heat = _safe_float_min("min_corpse_heat")
+    min_graze_flow = _safe_float_min("min_graze_flow")
+    min_poison_dmg = _safe_float_min("poison_dmg")
+    max_step_res = _safe_float_max("max_abs_step_residual")
     step_rel = (
-        float(max_step_res / max(float(init_total_energy), 1e-6))
-        if (init_total_energy is not None and init_fin)
+        float(max_step_res / max(init_f, 1e-6))
+        if (max_step_res is not None and init_f is not None and init_fin)
         else max_step_res
     )
-    repro_cont = int(np.sum(np.asarray(chunk_stats.repro_contention)))
-    bite_hits = int(np.sum(np.asarray(chunk_stats.bite_hits)))
-    poison_dmg = float(np.sum(np.asarray(chunk_stats.poison_dmg)))
-    poison_deaths = int(np.sum(np.asarray(chunk_stats.poison_deaths)))
-    poison_deaths_overlap = int(np.sum(np.asarray(chunk_stats.poison_deaths_overlap)))
-    poison_threshold_hits = int(np.sum(np.asarray(chunk_stats.poison_threshold_hits)))
-    predator_assim_flow = float(np.sum(np.asarray(chunk_stats.predator_assim_flow)))
-    predator_on_grazer_assim = float(np.sum(np.asarray(chunk_stats.predator_on_grazer_assim)))
 
-    ok = bool(
-        finite_ok
-        and abs_rr < tol
-        and step_rel < tol
-        and min_cell_r >= -1e-9
-        and min_corpse_heat >= -1e-9
-        and min_graze_flow >= -1e-9
-        and min_poison_dmg >= -1e-9
-    )
+    repro_cont = _safe_int_sum("repro_contention")
+    bite_hits = _safe_int_sum("bite_hits")
+    poison_dmg = _safe_float_sum("poison_dmg")
+    poison_deaths = _safe_int_sum("poison_deaths")
+    poison_deaths_overlap = _safe_int_sum("poison_deaths_overlap")
+    poison_threshold_hits = _safe_int_sum("poison_threshold_hits")
+    predator_assim_flow = _safe_float_sum("predator_assim_flow")
+    predator_on_grazer_assim = _safe_float_sum("predator_on_grazer_assim")
+
+    if rel_fin and abs_rr >= tol:
+        if first_bad_field is None:
+            first_bad_field = "rel_energy_residual"
+        reasons.append(f"abs_rel_residual>={tol}")
+    if step_rel is not None and step_rel >= tol:
+        if first_bad_field is None:
+            first_bad_field = "max_abs_step_residual"
+        reasons.append(f"max_abs_step_rel_residual>={tol}")
+
+    for fname in (
+        "min_cell_r",
+        "min_corpse_heat",
+        "min_graze_flow",
+        "poison_dmg",
+        "graze_flow",
+        "predation_flow",
+        "predator_assim_flow",
+        "predator_on_grazer_assim",
+    ):
+        val = _safe_float_min(fname)
+        if val is not None and val < -1e-9:
+            if first_bad_field is None:
+                first_bad_field = fname
+            reasons.append(f"negative:{fname}")
+
+    for fname in (
+        "pop",
+        "births",
+        "deaths",
+        "bite_hits",
+        "poison_deaths",
+        "poison_deaths_overlap",
+        "poison_threshold_hits",
+        "repro_contention",
+    ):
+        val = _safe_int_min(fname)
+        if val is not None and val < 0:
+            if first_bad_field is None:
+                first_bad_field = fname
+            reasons.append(f"negative:{fname}")
+
+    if (
+        bool(np.all(np.isfinite(arrays["predator_on_grazer_assim"])))
+        and bool(np.all(np.isfinite(arrays["predator_assim_flow"])))
+        and not bool(np.all(arrays["predator_on_grazer_assim"] <= arrays["predator_assim_flow"] + 1e-5))
+    ):
+        if first_bad_field is None:
+            first_bad_field = "predator_on_grazer_assim"
+        reasons.append("dominance:predator_on_grazer_assim>predator_assim_flow")
+
+    if (
+        bool(np.all(np.isfinite(arrays["poison_deaths"])))
+        and bool(np.all(np.isfinite(arrays["poison_deaths_overlap"])))
+        and bool(np.all(np.isfinite(arrays["poison_threshold_hits"])))
+        and not bool(
+            np.all(arrays["poison_deaths"] + arrays["poison_deaths_overlap"] <= arrays["poison_threshold_hits"])
+        )
+    ):
+        if first_bad_field is None:
+            first_bad_field = "poison_deaths"
+        reasons.append("dominance:poison_deaths+overlap>poison_threshold_hits")
+
+    ok = bool(finite_ok and len(reasons) == 0)
     return {
         "ok": ok,
         "finite_ok": finite_ok,
-        "abs_rel_residual": abs_rr,
+        "first_bad_field": first_bad_field,
+        "reasons": reasons,
+        "abs_rel_residual": abs_rr if math.isfinite(abs_rr) else None,
         "max_abs_step_residual": max_step_res,
         "max_abs_step_rel_residual": step_rel,
         "min_cell_r": min_cell_r,
@@ -564,7 +721,7 @@ def calibrate_obs_group_scales(
     init_pop: int = 128,
     target_group_rms: float = 0.15,
 ) -> dict[str, Any]:
-    """Calibrate obs_scale_{ortho,grad,vis} on independent seeds to equalize RMS(x_g W_g)."""
+    """Calibrate obs_scale_{ortho,grad,vis} and equal-total-RMS multiplier on independent seeds."""
     unscaled = base_params._replace(
         obs_scale_ortho=1.0,
         obs_scale_grad=1.0,
@@ -579,6 +736,8 @@ def calibrate_obs_group_scales(
     ortho_list: list[float] = []
     grad_list: list[float] = []
     prop_list: list[float] = []
+    ext_all_raw_list: list[float] = []
+    calib_states: list[tuple[WorldState, np.ndarray, np.ndarray]] = []
     for s in calib_seeds:
         st = init_world(shape, unscaled, seed=int(s), init_pop=init_pop)
         alive = np.asarray(st.alive, dtype=bool)
@@ -590,11 +749,29 @@ def calibrate_obs_group_scales(
         ortho_list.append(rms["ortho"])
         grad_list.append(rms["grad"])
         prop_list.append(rms["prop"])
+        ext_all_raw_list.append(rms["ext_all"])
+        calib_states.append((st, alive, wt))
 
     mean_res = float(np.mean(res_list))
     mean_vis = float(np.mean(vis_list))
+    mean_ext_raw = float(np.mean(ext_all_raw_list))
     s_res = float(target_group_rms / max(1e-6, mean_res))
     s_vis = float(target_group_rms / max(1e-6, mean_vis))
+
+    normed = unscaled._replace(
+        obs_scale_ortho=s_res,
+        obs_scale_grad=s_res,
+        obs_scale_chem=1.0,
+        obs_scale_vis=s_vis,
+    )
+    ext_all_norm_list: list[float] = []
+    for st, alive, wt in calib_states:
+        obs_norm = np.asarray(compute_state_observations(st, normed, shape), dtype=np.float32)[alive]
+        rms_n = _first_layer_group_rms(obs_norm, wt, shape.obs_dim, shape.hidden_dim)
+        ext_all_norm_list.append(rms_n["ext_all"])
+    mean_ext_norm = float(np.mean(ext_all_norm_list))
+    s_total_matched = float(mean_ext_norm / max(1e-6, mean_ext_raw))
+
     return {
         "calib_seeds": list(calib_seeds),
         "target_group_rms": float(target_group_rms),
@@ -603,10 +780,67 @@ def calibrate_obs_group_scales(
         "raw_rms_grad_mean": float(np.mean(grad_list)),
         "raw_rms_vis_mean": mean_vis,
         "raw_rms_prop_mean": float(np.mean(prop_list)),
+        "raw_rms_ext_all_mean": mean_ext_raw,
+        "norm_rms_ext_all_mean": mean_ext_norm,
         "obs_scale_ortho": s_res,
         "obs_scale_grad": s_res,
         "obs_scale_chem": 1.0,
         "obs_scale_vis": s_vis,
+        "obs_scale_total_matched": s_total_matched,
+    }
+
+
+def summarize_seed_level_stats(
+    valid_seed_means: list[float],
+    popmean: float = 0.5,
+) -> dict[str, Any]:
+    """Compute seed-level duel mean and one-sample t-test against 0.5, returning None on zero variance."""
+    vals = [float(v) for v in valid_seed_means]
+    n = len(vals)
+    if n == 0:
+        return {
+            "n_valid_seeds": 0,
+            "per_seed_shA": [],
+            "seed_level_mean_shA": None,
+            "seed_level_diff_from_05": None,
+            "seed_level_std_shA": None,
+            "seed_level_ttest_vs_05_p": None,
+            "seed_level_ttest_note": "no_valid_seeds",
+        }
+    arr = np.asarray(vals, dtype=np.float64)
+    mean = float(np.mean(arr))
+    diff = float(mean - popmean)
+    if n < 2:
+        return {
+            "n_valid_seeds": n,
+            "per_seed_shA": vals,
+            "seed_level_mean_shA": mean,
+            "seed_level_diff_from_05": diff,
+            "seed_level_std_shA": None,
+            "seed_level_ttest_vs_05_p": None,
+            "seed_level_ttest_note": "insufficient_seeds",
+        }
+    std = float(np.std(arr, ddof=1))
+    if std <= 1e-12:
+        note = "zero_variance_nonzero_effect" if abs(diff) > 1e-12 else "zero_variance_at_null"
+        return {
+            "n_valid_seeds": n,
+            "per_seed_shA": vals,
+            "seed_level_mean_shA": mean,
+            "seed_level_diff_from_05": diff,
+            "seed_level_std_shA": std,
+            "seed_level_ttest_vs_05_p": None,
+            "seed_level_ttest_note": note,
+        }
+    p_val = float(stats.ttest_1samp(arr, popmean=popmean).pvalue)
+    return {
+        "n_valid_seeds": n,
+        "per_seed_shA": vals,
+        "seed_level_mean_shA": mean,
+        "seed_level_diff_from_05": diff,
+        "seed_level_std_shA": std,
+        "seed_level_ttest_vs_05_p": p_val if math.isfinite(p_val) else None,
+        "seed_level_ttest_note": "ok" if math.isfinite(p_val) else "nonfinite_ttest",
     }
 
 
@@ -616,24 +850,35 @@ def audit_treatment_mechanics(
     state: WorldState | None = None,
     diag_seed: int = 82006,
     init_pop: int = 128,
+    agent_indices: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Measure effective gains, RMS(x_g W_g), split mutation counts, and parent-child action delta."""
+    """Measure effective gains, RMS(x_g W_g), split mutation counts/RMS, saturation, and action delta."""
     st = state if state is not None else init_world(shape, cond_params, seed=diag_seed, init_pop=init_pop)
     alive = np.asarray(st.alive, dtype=bool)
-    n_alive = int(np.sum(alive))
-    obs_all = np.asarray(compute_state_observations(st, cond_params, shape), dtype=np.float32)
-    obs_alive = obs_all[alive]
-    wt_all = np.asarray(st.brain_weights, dtype=np.float32)
-    wt_alive = wt_all[alive]
-    gates_alive = np.asarray(
-        effective_sensor_gates(st.sensor_gates, cond_params), dtype=np.float32
-    )[alive]
-    mult_alive = np.asarray(
-        effective_obs_channel_multipliers(st.sensor_gates, cond_params), dtype=np.float32
-    )[alive]
+    if agent_indices is not None:
+        sel = np.asarray(agent_indices, dtype=np.int32)
+    else:
+        sel = np.flatnonzero(alive).astype(np.int32)
+    n_sel = int(sel.size)
+    if n_sel == 0:
+        raise ValueError("audit_treatment_mechanics requires at least 1 selected living agent")
 
-    rms = _first_layer_group_rms(obs_alive, wt_alive, shape.obs_dim, shape.hidden_dim)
-    vis_res_ratio = float(rms["vis"] / max(1e-9, rms["res_all"]))
+    obs_all = np.asarray(compute_state_observations(st, cond_params, shape), dtype=np.float32)
+    obs_sel = obs_all[sel]
+    wt_all = np.asarray(st.brain_weights, dtype=np.float32)
+    wt_sel = wt_all[sel]
+    hidden_sel = np.asarray(st.hidden, dtype=np.float32)[sel]
+    raw_gates_sel = np.asarray(st.sensor_gates, dtype=np.float32)[sel]
+    gates_sel = np.asarray(
+        effective_sensor_gates(st.sensor_gates, cond_params), dtype=np.float32
+    )[sel]
+    mult_sel = np.asarray(
+        effective_obs_channel_multipliers(st.sensor_gates, cond_params), dtype=np.float32
+    )[sel]
+
+    rms = _first_layer_group_rms(obs_sel, wt_sel, shape.obs_dim, shape.hidden_dim)
+    vis_res_ratio = float(rms["vis"] / rms["res_all"]) if rms["res_all"] > 1e-12 else None
+    hidden_sat_frac = float(np.mean(np.abs(hidden_sel) > 0.9))
 
     # Exact reproduction-equivalent mutation draw and parent-child action perturbation
     n_params = int(wt_all.shape[1])
@@ -645,9 +890,20 @@ def audit_treatment_mechanics(
         if float(cond_params.ext_input_mutation_rate) >= 0.0
         else base_rate
     )
-    exp_mut_ext = float(ext_len * ext_rate) if int(cond_params.freeze_brain) == 0 else 0.0
-    exp_mut_prop = float((in_len - ext_len) * base_rate) if int(cond_params.freeze_brain) == 0 else 0.0
-    exp_mut_rec_out = float((n_params - in_len) * base_rate) if int(cond_params.freeze_brain) == 0 else 0.0
+    frozen = int(cond_params.freeze_brain) == 1
+    exp_mut_ext = 0.0 if frozen else float(ext_len * ext_rate)
+    exp_mut_prop = 0.0 if frozen else float((in_len - ext_len) * base_rate)
+    exp_mut_rec_out = 0.0 if frozen else float((n_params - in_len) * base_rate)
+    exp_mut_nonzero_obs = (
+        0.0
+        if frozen
+        else float(ext_rate * shape.hidden_dim * np.mean(np.sum(np.abs(obs_sel[:, :21]) > 1e-12, axis=1)))
+    )
+    ext_l1_mut_rms_theo = (
+        0.0
+        if frozen
+        else float(float(cond_params.mutation_std_brain) * np.sqrt(ext_rate * np.mean(np.sum(obs_sel[:, :21] ** 2, axis=1))))
+    )
 
     _, _, _, k_mut_gate, _, k_mut_mask, k_mut_brain, _, _, _, _ = jax.random.split(
         jax.random.PRNGKey(diag_seed + 17), 11
@@ -655,14 +911,14 @@ def audit_treatment_mechanics(
     param_idx = jnp.arange(n_params, dtype=jnp.int32)
     p_mut = jnp.where(param_idx < ext_len, jnp.float32(ext_rate), jnp.float32(base_rate))
     mut_mask = np.asarray(
-        jax.random.bernoulli(k_mut_mask, p=p_mut[None, :], shape=(n_alive, n_params)).astype(jnp.float32)
+        jax.random.bernoulli(k_mut_mask, p=p_mut[None, :], shape=(n_sel, n_params)).astype(jnp.float32)
     )
     brain_noise = np.asarray(
-        jax.random.normal(k_mut_brain, (n_alive, n_params), dtype=jnp.float32) * cond_params.mutation_std_brain
+        jax.random.normal(k_mut_brain, (n_sel, n_params), dtype=jnp.float32) * cond_params.mutation_std_brain
     )
-    if int(cond_params.freeze_brain) == 1:
-        mut_mask.fill(0.0)
-    child_wt = wt_alive + mut_mask * brain_noise
+    if frozen:
+        mut_mask = np.zeros_like(mut_mask)
+    child_wt = wt_sel + mut_mask * brain_noise
 
     emp_mut_ext = float(np.mean(np.sum(mut_mask[:, :ext_len], axis=1)))
     emp_mut_prop = float(np.mean(np.sum(mut_mask[:, ext_len:in_len], axis=1)))
@@ -670,54 +926,72 @@ def audit_treatment_mechanics(
 
     if int(cond_params.evolve_sensor_gates) == 1 and float(cond_params.mutation_std_gate) > 0.0:
         g_noise = np.asarray(
-            jax.random.normal(k_mut_gate, (n_alive, 4), dtype=jnp.float32) * cond_params.mutation_std_gate
+            jax.random.normal(k_mut_gate, (n_sel, 4), dtype=jnp.float32) * cond_params.mutation_std_gate
         )
-        raw_g_child = np.clip(np.asarray(st.sensor_gates, dtype=np.float32)[alive] + g_noise, 0.0, 1.0)
-        child_obs = obs_alive.copy()
-        # Re-scale child observations using ratio of child vs parent multipliers where parent > 0
-        mult_child = np.asarray(
-            effective_obs_channel_multipliers(jnp.asarray(raw_g_child, dtype=jnp.float32), cond_params),
-            dtype=np.float32,
-        )
+        raw_g_child = np.clip(raw_gates_sel + g_noise, 0.0, 1.0)
         st_child_dummy = st._replace(
-            sensor_gates=jnp.asarray(st.sensor_gates, dtype=jnp.float32).at[jnp.flatnonzero(alive)].set(
+            sensor_gates=jnp.asarray(st.sensor_gates, dtype=jnp.float32).at[jnp.asarray(sel)].set(
                 jnp.asarray(raw_g_child, dtype=jnp.float32)
             )
         )
-        child_obs = np.asarray(compute_state_observations(st_child_dummy, cond_params, shape), dtype=np.float32)[alive]
-        _ = mult_child
+        child_obs = np.asarray(compute_state_observations(st_child_dummy, cond_params, shape), dtype=np.float32)[sel]
     else:
-        child_obs = obs_alive
+        child_obs = obs_sel
 
-    h_in = jnp.zeros((n_alive, shape.hidden_dim), dtype=jnp.float32)
+    h_zero = jnp.zeros((n_sel, shape.hidden_dim), dtype=jnp.float32)
+    h_real = jnp.asarray(hidden_sel, dtype=jnp.float32)
     fwd = jax.vmap(lambda o, h, wt: forward_brain(o, h, wt, shape.obs_dim, shape.hidden_dim, shape.act_dim))
-    act_p, _ = fwd(jnp.asarray(obs_alive), h_in, jnp.asarray(wt_alive))
-    act_c, _ = fwd(jnp.asarray(child_obs), h_in, jnp.asarray(child_wt))
+    act_p, _ = fwd(jnp.asarray(obs_sel), h_zero, jnp.asarray(wt_sel))
+    act_c, _ = fwd(jnp.asarray(child_obs), h_zero, jnp.asarray(child_wt))
     act_p_np = np.asarray(act_p, dtype=np.float32)
     act_c_np = np.asarray(act_c, dtype=np.float32)
     l2_delta = np.linalg.norm(act_c_np - act_p_np, axis=-1)
 
+    act_p_rh, _ = fwd(jnp.asarray(obs_sel), h_real, jnp.asarray(wt_sel))
+    act_c_rh, _ = fwd(jnp.asarray(child_obs), h_real, jnp.asarray(child_wt))
+    l2_delta_real_hidden = np.linalg.norm(
+        np.asarray(act_c_rh, dtype=np.float32) - np.asarray(act_p_rh, dtype=np.float32), axis=-1
+    )
+
+    vis_silent_mask = gates_sel[:, 3] == 0.0
+    dz = float(np.clip(float(cond_params.sensor_gate_deadzone), 0.0, 0.95)) if int(cond_params.evolve_sensor_gates) == 1 else 0.0
+    silent_vis_depth = (
+        float(np.mean(np.maximum(0.0, dz - raw_gates_sel[vis_silent_mask, 3])))
+        if np.any(vis_silent_mask)
+        else None
+    )
+
     return {
-        "n_alive": n_alive,
-        "eff_gate_mean": [float(x) for x in np.mean(gates_alive, axis=0)],
-        "eff_mult_ortho": float(np.mean(mult_alive[:, 0])),
-        "eff_mult_grad": float(np.mean(mult_alive[:, 1:3])),
-        "eff_mult_vis": float(np.mean(mult_alive[:, 9:21])),
-        "eff_mult_prop": float(np.mean(mult_alive[:, 21:24])),
-        "obs_rms_ext": float(np.sqrt(np.mean(obs_alive[:, :21] ** 2))),
+        "n_alive": n_sel,
+        "raw_gate_mean": [float(x) for x in np.mean(raw_gates_sel, axis=0)],
+        "eff_gate_mean": [float(x) for x in np.mean(gates_sel, axis=0)],
+        "frac_vis_silent": float(np.mean(vis_silent_mask)),
+        "silent_vis_raw_depth_mean": silent_vis_depth,
+        "eff_mult_ortho": float(np.mean(mult_sel[:, 0])),
+        "eff_mult_grad": float(np.mean(mult_sel[:, 1:3])),
+        "eff_mult_vis": float(np.mean(mult_sel[:, 9:21])),
+        "eff_mult_prop": float(np.mean(mult_sel[:, 21:24])),
+        "obs_rms_ext": float(np.sqrt(np.mean(obs_sel[:, :21] ** 2))),
         "rms_xW": rms,
+        "rms_xW_vis": float(rms["vis"]),
+        "rms_xW_res_all": float(rms["res_all"]),
+        "rms_xW_ext_all": float(rms["ext_all"]),
         "vis_to_res_rms_ratio": vis_res_ratio,
+        "hidden_sat_frac": hidden_sat_frac,
         "expected_mut_counts": {
             "w_in_ext": exp_mut_ext,
             "w_in_prop": exp_mut_prop,
             "w_rec_out": exp_mut_rec_out,
         },
+        "expected_mut_counts_nonzero_obs": exp_mut_nonzero_obs,
+        "ext_weight_mut_l1_rms_theoretical": ext_l1_mut_rms_theo,
         "empirical_mut_counts": {
             "w_in_ext": emp_mut_ext,
             "w_in_prop": emp_mut_prop,
             "w_rec_out": emp_mut_rec_out,
         },
         "parent_child_l2_action_delta": float(np.mean(l2_delta)),
+        "parent_child_l2_action_delta_real_hidden": float(np.mean(l2_delta_real_hidden)),
         "parent_child_abs_thrust_delta": float(np.mean(np.abs(act_c_np[:, 0] - act_p_np[:, 0]))),
         "parent_child_abs_turn_delta": float(np.mean(np.abs(act_c_np[:, 1] - act_p_np[:, 1]))),
     }

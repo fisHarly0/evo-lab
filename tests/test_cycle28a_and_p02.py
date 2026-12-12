@@ -27,12 +27,13 @@ from evo_lab.analysis.experiment_utils import (
     save_checkpoint_bundle,
     save_checkpoint_with_meta,
     summarize_duels_strict,
+    summarize_seed_level_stats,
 )
 from evo_lab.sim.brain import forward_brain
 from evo_lab.sim.config import WorldShape, make_preset
 from evo_lab.sim.state import StepStats
 from evo_lab.sim.world import compute_state_observations, init_world, step_world
-from scripts import run_cycle28a
+from scripts import run_cycle28a, run_cycle30
 
 
 def _base_valid_stats() -> StepStats:
@@ -69,17 +70,32 @@ def test_r8_failed_seed_and_duel_strictly_excluded(tmp_path: Path, monkeypatch) 
     assert s_bad["pooled_shA"] is None
     assert s_bad["wins_over_evaluable"] is None
 
-    # End-to-end fault injection into Cycle 28A first seed: must NEVER enter duels or probes
+    # End-to-end fault injection into Cycle 28A first seed: must abort after chunk 1 & NEVER enter duels/probes
     orig_check = run_cycle28a.check_physical_invariants
-    called = {"n": 0}
+    orig_run_chunk = run_cycle28a.run_chunk
+    called = {"check": 0, "first_seed_chunks": 0}
+
+    def _count_chunk(st, params, shape, steps):
+        is_full_raw_train = (
+            int(params.evolve_sensor_gates) == 0
+            and int(params.freeze_brain) == 0
+            and int(params.sensor_blind) == 0
+            and int(params.obs_channel_mask) == 0
+            and float(params.ext_input_mutation_rate) < 0.0
+            and float(params.obs_scale_vis) == 1.0
+        )
+        if is_full_raw_train:
+            called["first_seed_chunks"] += 1
+        return orig_run_chunk(st, params, shape, steps)
 
     def _inject_fail(chunk_stats, rel_residual, init_total_energy=None, tol=1e-4):
         res = orig_check(chunk_stats, rel_residual, init_total_energy=init_total_energy, tol=tol)
-        called["n"] += 1
-        if called["n"] == 1:
-            res = {**res, "ok": False}
+        called["check"] += 1
+        if called["check"] == 1:
+            res = {**res, "ok": False, "first_bad_field": "injected_test_spike", "reasons": ["injected"]}
         return res
 
+    monkeypatch.setattr(run_cycle28a, "run_chunk", _count_chunk)
     monkeypatch.setattr(run_cycle28a, "check_physical_invariants", _inject_fail)
     out_dir = tmp_path / "r8_ckpt"
     summary_out = tmp_path / "r8_summary.json"
@@ -91,13 +107,22 @@ def test_r8_failed_seed_and_duel_strictly_excluded(tmp_path: Path, monkeypatch) 
     run_cycle28a.main()
     data = json.loads(summary_out.read_text(encoding="utf-8"))
     assert data["invariants_ok"] is False
-    # full_raw seed 2201 failed invariants -> excluded from COMPLETE, duels, and probes
-    assert data["part1"][0]["seeds"][0]["invariants_ok"] is False
-    assert data["part1"][0]["seeds"][0]["status"] == "invalid_invariants"
-    full_blind_duel = [p for p in data["part2"] if p["pair"] == "full_raw_vs_blind"][0]
-    assert full_blind_duel["n_evaluable"] == 0
-    assert full_blind_duel["n_invalid_invariants"] == 1
-    assert full_blind_duel["pooled_shA"] is None
+    # full_raw seed 2201 aborted right after chunk 1 -> only 1 chunk run, excluded from COMPLETE, duels, and probes
+    assert called["first_seed_chunks"] == 1
+    s0 = data["part1"][0]["seeds"][0]
+    assert s0["invariants_ok"] is False
+    assert s0["status"] == "invalid_invariants"
+    assert s0["completed_ticks"] == 20
+    assert s0["failed_chunk_start"] == 0
+    assert s0["failed_chunk_end"] == 20
+    assert s0["failed_first_field"] == "injected_test_spike"
+    assert len(s0["trajectory"]) == 1
+    for pair_name in ("full_low_gain_vs_full_raw", "full_mutation_matched_vs_full_raw"):
+        p_row = [p for p in data["part2"] if p["pair"] == pair_name][0]
+        assert p_row["n_evaluable"] == 0
+        assert p_row["n_invalid_invariants"] == 2
+        assert p_row["n_invalid_pairs"] == 1
+        assert p_row["pooled_shA"] is None
     assert data["part3_probes"]["full_raw"]["n_present"] == 0
 
 
@@ -105,25 +130,66 @@ def test_r9_all_stepstats_fields_finite_and_nonneg_poison() -> None:
     st = _base_valid_stats()
     assert check_physical_invariants(st, 0.0, init_total_energy=100.0)["ok"] is True
 
-    for field_name in ("predator_on_grazer_assim", "mean_emit_c1", "energy_residual", "poison_dmg"):
-        bad = st._replace(**{field_name: jnp.array([float("nan")])})
-        assert check_physical_invariants(bad, 0.0, init_total_energy=100.0)["ok"] is False
+    # Malformed NaN / Inf injected into EVERY StepStats field (including int counts) must return structured ok=False
+    for field_name in st._fields:
+        for bad_val in (float("nan"), float("inf")):
+            bad = st._replace(**{field_name: jnp.array([bad_val])})
+            res = check_physical_invariants(bad, 0.0, init_total_energy=100.0)
+            assert res["ok"] is False
+            assert res["finite_ok"] is False
+            assert res["first_bad_field"] == field_name
 
-    neg_poison = st._replace(poison_dmg=jnp.array([-1.0]))
-    assert check_physical_invariants(neg_poison, 0.0, init_total_energy=100.0)["ok"] is False
+    for neg_field in ("poison_dmg", "predation_flow", "predator_on_grazer_assim", "predator_assim_flow"):
+        bad_neg = st._replace(**{neg_field: jnp.array([-1.0])})
+        res = check_physical_invariants(bad_neg, 0.0, init_total_energy=100.0)
+        assert res["ok"] is False
+
+    bad_dom = st._replace(
+        predator_assim_flow=jnp.array([1.0]),
+        predator_on_grazer_assim=jnp.array([2.0]),
+    )
+    res_dom = check_physical_invariants(bad_dom, 0.0, init_total_energy=100.0)
+    assert res_dom["ok"] is False
+    assert res_dom["first_bad_field"] == "predator_on_grazer_assim"
 
 
 def test_r10_mandatory_hashes_and_shared_code_digest(tmp_path: Path) -> None:
+    import hashlib
+
     shape = WorldShape(max_agents=16, grid_size=8, world_size=64.0)
     params = make_preset("exp1a")
     st = init_world(shape, params, seed=5, init_pop=8)
     fp, meta = make_run_fingerprint("test", params, shape, 5, 8, 0, "r10_test")
     cdir = tmp_path / "r10"
     save_checkpoint_with_meta(st, cdir, meta)
-    save_checkpoint_bundle(st, cdir, meta, {"ok": True}, invariants_ok=True)
+    save_checkpoint_bundle(st, cdir, meta, {"seed": 5, "fingerprint": fp, "invariants_ok": True}, invariants_ok=True)
+
+    # Mismatched summary seed on save must be rejected
+    with pytest.raises(ValueError, match="Summary seed mismatch"):
+        save_checkpoint_bundle(
+            st, tmp_path / "r10_bad_save", meta, {"seed": 88, "fingerprint": fp, "invariants_ok": True}, invariants_ok=True
+        )
+
+    # Tampered actual_tick (0 -> 42) in meta.json must be rejected
+    meta_orig = json.loads((cdir / "meta.json").read_text(encoding="utf-8"))
+    meta_bad_tick = {**meta_orig, "actual_tick": 42}
+    (cdir / "meta.json").write_text(json.dumps(meta_bad_tick), encoding="utf-8")
+    with pytest.raises(ValueError, match="actual_tick"):
+        load_verified_checkpoint(cdir, shape, params, fp)
+    (cdir / "meta.json").write_text(json.dumps(meta_orig), encoding="utf-8")
+
+    # Summary with mismatched seed even if summary_sha256 matches must be rejected on bundle load
+    bad_sum_path = cdir / "run_summary.json"
+    bad_sum_text = json.dumps({"seed": 88, "fingerprint": fp, "invariants_ok": True}, separators=(",", ":"))
+    bad_sum_path.write_text(bad_sum_text, encoding="utf-8")
+    bad_sum_sha = hashlib.sha256(bad_sum_text.encode("utf-8")).hexdigest()
+    (cdir / "meta.json").write_text(json.dumps({**meta_orig, "summary_sha256": bad_sum_sha}), encoding="utf-8")
+    with pytest.raises(ValueError, match="seed mismatch"):
+        load_verified_checkpoint_bundle(cdir, shape, params, fp, expected_ticks=0)
+    (cdir / "meta.json").write_text(json.dumps(meta_orig), encoding="utf-8")
 
     # Removing ckpt_sha256 from meta.json must be rejected
-    meta_loaded = json.loads((cdir / "meta.json").read_text(encoding="utf-8"))
+    meta_loaded = {**meta_orig}
     meta_loaded.pop("ckpt_sha256", None)
     (cdir / "meta.json").write_text(json.dumps(meta_loaded), encoding="utf-8")
     with pytest.raises(ValueError, match="ckpt_sha256"):
@@ -131,10 +197,26 @@ def test_r10_mandatory_hashes_and_shared_code_digest(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="ckpt_sha256"):
         load_verified_checkpoint_bundle(cdir, shape, params, fp, expected_ticks=0)
 
-    # Modifying shared evo_lab/analysis/tox_eval.py inside digest changes both C29 & C30 digests
-    d_base = get_code_digest(ROOT)
-    assert len(d_base) == 16
-    assert "scripts/run_cycle30.py" != "scripts/run_cycle29.py"
+    # Real temp-copy mutation of evo_lab/analysis/tox_eval.py changes BOTH C29 and C30 digests
+    fake_root = tmp_path / "fake_repo"
+    (fake_root / "evo_lab" / "analysis").mkdir(parents=True)
+    (fake_root / "scripts").mkdir(parents=True)
+    tox_src = (ROOT / "evo_lab" / "analysis" / "tox_eval.py").read_text(encoding="utf-8")
+    c29_src = (ROOT / "scripts" / "run_cycle29.py").read_text(encoding="utf-8")
+    c30_src = (ROOT / "scripts" / "run_cycle30.py").read_text(encoding="utf-8")
+    fake_tox = fake_root / "evo_lab" / "analysis" / "tox_eval.py"
+    fake_c29 = fake_root / "scripts" / "run_cycle29.py"
+    fake_c30 = fake_root / "scripts" / "run_cycle30.py"
+    fake_tox.write_text(tox_src, encoding="utf-8")
+    fake_c29.write_text(c29_src, encoding="utf-8")
+    fake_c30.write_text(c30_src, encoding="utf-8")
+    d29_before = get_code_digest(fake_root, extra_paths=[fake_c29])
+    d30_before = get_code_digest(fake_root, extra_paths=[fake_c30])
+    fake_tox.write_text(tox_src + "\n# r10 digest change probe\n", encoding="utf-8")
+    d29_after = get_code_digest(fake_root, extra_paths=[fake_c29])
+    d30_after = get_code_digest(fake_root, extra_paths=[fake_c30])
+    assert d29_after != d29_before
+    assert d30_after != d30_before
 
 
 def test_p02_low_energy_5e7_poison_death_attribution() -> None:
@@ -171,7 +253,7 @@ def test_p02_low_energy_5e7_poison_death_attribution() -> None:
     assert int(st_stats.poison_deaths_overlap) == 0
 
 
-def test_cycle28a_eight_treatments_mechanics_and_baked_weights() -> None:
+def test_cycle28a_nine_treatments_mechanics_and_baked_weights() -> None:
     shape = WorldShape(max_agents=64, grid_size=16, world_size=128.0)
     pb = make_preset("exp1a")._replace(
         basal_cost_coeff=0.004,
@@ -187,6 +269,7 @@ def test_cycle28a_eight_treatments_mechanics_and_baked_weights() -> None:
         shape, pb, calib_seeds=(82001, 82002), init_pop=48, target_group_rms=0.15
     )
     conds = dict(run_cycle28a.build_cycle28a_conditions(pb, calib))
+    assert len(conds) == 9
     audits = {
         name: audit_treatment_mechanics(shape, cparams, state=None, diag_seed=82006, init_pop=48)
         for name, cparams in conds.items()
@@ -195,17 +278,24 @@ def test_cycle28a_eight_treatments_mechanics_and_baked_weights() -> None:
     # 1. full_raw shows huge visual dominance; full_normalized equalizes vis vs res_all RMS
     assert audits["full_raw"]["vis_to_res_rms_ratio"] > 5.0
     norm = audits["full_normalized"]
+    tot_m = audits["full_total_rms_matched"]
     assert 0.80 <= norm["vis_to_res_rms_ratio"] <= 1.25
     assert 0.10 <= norm["rms_xW"]["vis"] <= 0.20
     assert 0.10 <= norm["rms_xW"]["res_all"] <= 0.20
+    # full_total_rms_matched preserves raw vis/res ratio while attenuating total external RMS
+    assert tot_m["vis_to_res_rms_ratio"] == pytest.approx(audits["full_raw"]["vis_to_res_rms_ratio"], rel=1e-4)
+    assert tot_m["rms_xW_ext_all"] == pytest.approx(norm["rms_xW_ext_all"], rel=0.15)
+    assert audits["blind"]["vis_to_res_rms_ratio"] is None
 
     # 2. full_low_gain vs deadzone_gate vs continuous_gate_matched share identical initial effective gain 0.23076923
+    # AND R12: deadzone_gate (sigma=0.052) matches continuous_gate_matched (sigma=0.08) action delta to < 1e-6!
     low = audits["full_low_gain"]
     dz = audits["deadzone_gate"]
     cont = audits["continuous_gate_matched"]
     assert low["eff_mult_vis"] == pytest.approx(run_cycle28a.LOW_GAIN_EXACT, abs=1e-6)
     assert dz["eff_mult_vis"] == pytest.approx(run_cycle28a.LOW_GAIN_EXACT, abs=1e-6)
     assert cont["eff_mult_vis"] == pytest.approx(run_cycle28a.LOW_GAIN_EXACT, abs=1e-6)
+    assert dz["parent_child_l2_action_delta"] == pytest.approx(cont["parent_child_l2_action_delta"], abs=1e-6)
     assert low["rms_xW"]["vis"] == pytest.approx(dz["rms_xW"]["vis"], abs=1e-4)
     assert low["rms_xW"]["res_all"] == pytest.approx(dz["rms_xW"]["res_all"], abs=1e-4)
     assert low["rms_xW"]["prop"] == pytest.approx(dz["rms_xW"]["prop"], abs=1e-6)
@@ -219,8 +309,16 @@ def test_cycle28a_eight_treatments_mechanics_and_baked_weights() -> None:
     assert mm_m["w_in_prop"] == pytest.approx(raw_m["w_in_prop"], abs=1e-6)
     assert mm_m["w_rec_out"] == pytest.approx(raw_m["w_rec_out"], abs=1e-6)
     assert audits["full_mutation_matched"]["parent_child_l2_action_delta"] < audits["full_raw"]["parent_child_l2_action_delta"]
+    assert audits["full_mutation_matched"]["ext_weight_mut_l1_rms_theoretical"] > 5.0 * audits["ortho_only"]["ext_weight_mut_l1_rms_theoretical"]
 
-    # 4. bake_effective_sensory_weights reproduces native forward_brain actions to < 1e-5 for ALL 8 conditions
+    # Freeze_brain=1 in audit_treatment_mechanics must succeed with 0 empirical mutations
+    st_f = init_world(shape, conds["full_raw"], seed=99, init_pop=16)
+    m_frozen = audit_treatment_mechanics(shape, conds["full_raw"]._replace(freeze_brain=1), state=st_f, diag_seed=77)
+    assert m_frozen["empirical_mut_counts"]["w_in_ext"] == 0.0
+    assert m_frozen["empirical_mut_counts"]["w_in_prop"] == 0.0
+    assert m_frozen["empirical_mut_counts"]["w_rec_out"] == 0.0
+
+    # 4. bake_effective_sensory_weights reproduces native forward_brain actions to < 1e-5 for ALL 9 conditions
     duel_neutral_p = pb._replace(
         evolve_sensor_gates=0,
         obs_channel_mask=0,
@@ -253,3 +351,75 @@ def test_cycle28a_eight_treatments_mechanics_and_baked_weights() -> None:
         )
         diff = float(np.max(np.abs(np.asarray(act_nat) - np.asarray(act_bak))))
         assert diff < 1e-5, f"{cname} baked weight parity diff={diff}"
+
+
+def test_r11_true_mirrored_duel_pair_exact_swap() -> None:
+    shape = WorldShape(max_agents=256, grid_size=32, world_size=128.0)
+    params = make_preset("exp1a")
+    st_a0 = init_world(shape, params, seed=501, init_pop=128)
+    st_b0 = init_world(shape, params, seed=502, init_pop=128)
+    # Distinguish pools clearly via neutral_tag (pool A < 0.25, pool B > 0.75) and size (all pure grazers)
+    body_a = np.asarray(st_a0.body_genes, dtype=np.float32).copy()
+    body_b = np.asarray(st_b0.body_genes, dtype=np.float32).copy()
+    body_a[:, 0] = 1.25
+    body_a[:, 1] = 0.05
+    body_b[:, 0] = 1.75
+    body_b[:, 1] = 0.10
+    st_a = st_a0._replace(body_genes=jnp.asarray(body_a))
+    st_b = st_b0._replace(body_genes=jnp.asarray(body_b))
+
+    prep = run_cycle28a.prepare_mirrored_duel_pair(
+        st_a,
+        params,
+        st_b,
+        params,
+        n_a=64,
+        n_b=64,
+        duel_params=params._replace(freeze_brain=1),
+        shape=shape,
+        sample_seed=2201001,
+        perm_seed=2201002,
+        world_seed=2201003,
+    )
+    assert prep["ok"] is True
+    st_fwd = prep["st_fwd"]
+    st_rev = prep["st_rev"]
+
+    n_tot = 128
+    # All 128 spawn positions, headings, grid, and rng_key must be bit-for-bit identical across mirror pair
+    np.testing.assert_array_equal(np.asarray(st_fwd.pos)[:n_tot], np.asarray(st_rev.pos)[:n_tot])
+    np.testing.assert_array_equal(np.asarray(st_fwd.heading)[:n_tot], np.asarray(st_rev.heading)[:n_tot])
+    np.testing.assert_array_equal(np.asarray(st_fwd.grid), np.asarray(st_rev.grid))
+    np.testing.assert_array_equal(
+        np.asarray(jax.random.key_data(st_fwd.rng_key)),
+        np.asarray(jax.random.key_data(st_rev.rng_key)),
+    )
+
+    # Every single occupied slot swaps clade label (1 <-> 2), while A/B founders are identical across mirror sides
+    c_fwd = np.asarray(st_fwd.clade_id)[:n_tot]
+    c_rev = np.asarray(st_rev.clade_id)[:n_tot]
+    assert int(np.sum(c_fwd == 1)) == 64 and int(np.sum(c_fwd == 2)) == 64
+    assert int(np.sum(c_fwd != c_rev)) == 128
+    assert np.array_equal(c_rev, 3 - c_fwd)
+
+    tag_fwd_a = np.sort(np.asarray(st_fwd.neutral_tag)[:n_tot][c_fwd == 1])
+    tag_rev_a = np.sort(np.asarray(st_rev.neutral_tag)[:n_tot][c_rev == 1])
+    tag_fwd_b = np.sort(np.asarray(st_fwd.neutral_tag)[:n_tot][c_fwd == 2])
+    tag_rev_b = np.sort(np.asarray(st_rev.neutral_tag)[:n_tot][c_rev == 2])
+    np.testing.assert_array_equal(tag_fwd_a, tag_rev_a)
+    np.testing.assert_array_equal(tag_fwd_b, tag_rev_b)
+
+
+def test_r14_zero_variance_seed_ttest_returns_null_not_one_and_c30_nan(monkeypatch) -> None:
+    res_eff = summarize_seed_level_stats([1.0, 1.0, 1.0], popmean=0.5)
+    assert res_eff["seed_level_mean_shA"] == 1.0
+    assert res_eff["seed_level_ttest_vs_05_p"] is None
+    assert res_eff["seed_level_ttest_note"] == "zero_variance_nonzero_effect"
+
+    res_null = summarize_seed_level_stats([0.5, 0.5, 0.5], popmean=0.5)
+    assert res_null["seed_level_ttest_vs_05_p"] is None
+    assert res_null["seed_level_ttest_note"] == "zero_variance_at_null"
+
+    monkeypatch.setattr(sys, "argv", ["run_cycle30.py", "--toxin-damage", "nan"])
+    with pytest.raises(ValueError, match="finite and non-negative"):
+        run_cycle30.main()

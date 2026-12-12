@@ -609,6 +609,22 @@ def evaluate_brain_body_foraging(
     return {"steps": steps, "n_per_cohort": m, "cohorts": clean_cohorts, "p_values": comparisons}
 
 
+_PROBE_STEP_CACHE: dict[tuple[int, int, int], Any] = {}
+
+
+def _get_probe_step_vmap(obs_dim: int, hidden_dim: int, act_dim: int):
+    key = (int(obs_dim), int(hidden_dim), int(act_dim))
+    fn = _PROBE_STEP_CACHE.get(key)
+    if fn is None:
+        import jax
+        from evo_lab.sim.brain import forward_brain
+
+        o_d, h_d, a_d = key
+        fn = jax.jit(jax.vmap(lambda o, hid, wt: forward_brain(o, hid, wt, o_d, h_d, a_d)))
+        _PROBE_STEP_CACHE[key] = fn
+    return fn
+
+
 def _probe_batch_actions(
     weights: Any,
     params: Any,
@@ -620,9 +636,7 @@ def _probe_batch_actions(
     gates: np.ndarray | None = None,
 ) -> np.ndarray:
     """Run deterministic CTRNN warmup + probe ticks; return mean actions [M, 5]."""
-    import jax
     import jax.numpy as jnp
-    from evo_lab.sim.brain import forward_brain
     from evo_lab.sim.state import effective_obs_channel_multipliers
 
     m = int(weights.shape[0])
@@ -639,9 +653,7 @@ def _probe_batch_actions(
     w_obs = jnp.asarray(w_np, dtype=jnp.float32)
     p_obs = jnp.asarray(p_np, dtype=jnp.float32)
 
-    step_vmap = jax.jit(
-        jax.vmap(lambda o, hid, wt: forward_brain(o, hid, wt, shape.obs_dim, shape.hidden_dim, shape.act_dim))
-    )
+    step_vmap = _get_probe_step_vmap(shape.obs_dim, shape.hidden_dim, shape.act_dim)
 
     for _ in range(warmup_ticks):
         if memless:

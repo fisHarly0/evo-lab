@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import sys
 from pathlib import Path
 from typing import Any
@@ -172,8 +173,8 @@ def main() -> None:
         t_cost = args.toxin_cost
     if args.toxin_damage is not None:
         t_dmg = args.toxin_damage
-    if t_cost < 0.0 or t_dmg < 0.0:
-        raise ValueError(f"toxin_cost ({t_cost}) and toxin_damage ({t_dmg}) must be non-negative")
+    if not (math.isfinite(t_cost) and math.isfinite(t_dmg) and t_cost >= 0.0 and t_dmg >= 0.0):
+        raise ValueError(f"toxin_cost ({t_cost}) and toxin_damage ({t_dmg}) must be finite and non-negative")
 
     protocol = "cycle30_quick" if args.quick else "cycle30_full"
     git_sha = get_git_sha(ROOT)
