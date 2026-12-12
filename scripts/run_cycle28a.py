@@ -23,6 +23,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from evo_lab.analysis.c28a_train import make_c28a_train_protocol, run_or_load_c28a_training_seed
 from evo_lab.analysis.diagnostics import evaluate_visual_counterfactuals
 from evo_lab.analysis.experiment_utils import (
     audit_treatment_mechanics,
@@ -34,17 +35,13 @@ from evo_lab.analysis.experiment_utils import (
     compute_state_rel_energy_residual,
     get_code_digest,
     get_git_sha,
-    load_verified_checkpoint_bundle,
-    make_run_fingerprint,
     sample_balanced_trophic_pair,
-    save_checkpoint_bundle,
     summarize_duels_strict,
     summarize_seed_level_stats,
 )
-from evo_lab.analysis.metrics import compute_metrics
 from evo_lab.sim.config import SimParams, WorldShape, make_preset
 from evo_lab.sim.state import WorldState
-from evo_lab.sim.world import init_world, run_chunk
+from evo_lab.sim.world import run_chunk
 
 LOW_GAIN_EXACT = (0.5 - 0.35) / (1.0 - 0.35)  # 0.23076923076923078
 DEADZONE_GATE_STD_MATCHED = 0.08 * (1.0 - 0.35)  # 0.052 matches effective active-zone mutation scale
@@ -264,6 +261,8 @@ def prepare_mirrored_duel_pair(
         nc_a = {"clade_label": 1, "state": state_a, "indices": bidx_a, "gate_override": 1.0, "weights_override": bw_a}
         nc_b = {"clade_label": 2, "state": state_b, "indices": bidx_b, "gate_override": 1.0, "weights_override": bw_b}
         nc_perm = int(perm_seed) + 2
+        out["nc_founders_digest_a"] = _indices_digest(bidx_a)
+        out["nc_founders_digest_b"] = _indices_digest(bidx_b)
         out["nc_st_fwd"] = build_shuffled_mixed_state(
             cohorts=[nc_a, nc_b],
             params=duel_params,
@@ -482,6 +481,8 @@ def _run_mirrored_duel_pair(
             "clone_rate_b": 0.0,
             "effective_founders_n_a": float(prep["k_founders"]),
             "effective_founders_n_b": float(prep["k_founders"]),
+            "founders_digest_a": prep["nc_founders_digest_a"],
+            "founders_digest_b": prep["nc_founders_digest_b"],
         }
         nc_f = _run_arena_state(
             prep["nc_st_fwd"], duel_params, shape, ticks, 0.5, flip_order=False, pair_meta=nc_meta
@@ -489,18 +490,32 @@ def _run_mirrored_duel_pair(
         nc_r = _run_arena_state(
             prep["nc_st_rev"], duel_params, shape, ticks, 0.5, flip_order=True, pair_meta=nc_meta
         )
-        nc_ok = (
-            nc_f["invariants_ok"] is True
-            and nc_r["invariants_ok"] is True
-            and nc_f["status"] in valid_st
-            and nc_r["status"] in valid_st
-            and nc_f["shA"] is not None
-            and nc_r["shA"] is not None
-        )
+        nc_f["side"] = "fwd"
+        nc_r["side"] = "rev"
+        nc_f_ok = nc_f["invariants_ok"] is True and nc_f["status"] in valid_st and nc_f["shA"] is not None
+        nc_r_ok = nc_r["invariants_ok"] is True and nc_r["status"] in valid_st and nc_r["shA"] is not None
+        if nc_f_ok and nc_r_ok:
+            nc_status = "complete_pair"
+            nc_mean: float | None = float(0.5 * (nc_f["shA"] + nc_r["shA"]))
+        elif nc_f["invariants_ok"] is False or nc_r["invariants_ok"] is False:
+            nc_status = "invalid_invariants"
+            nc_mean = None
+        elif nc_f["status"] == "double_extinction" and nc_r["status"] == "double_extinction":
+            nc_status = "double_extinction"
+            nc_mean = None
+        else:
+            nc_status = "partial_pair"
+            nc_mean = None
+        nc_inv_ok = bool(nc_f["invariants_ok"] is True and nc_r["invariants_ok"] is True)
         pair_out["noclone_sensitivity"] = {
             "k_founders": prep["k_founders"],
-            "pair_status": "complete_pair" if nc_ok else "incomplete",
-            "pair_mean_shA": float(0.5 * (nc_f["shA"] + nc_r["shA"])) if nc_ok else None,
+            "pair_status": nc_status,
+            "invariants_ok": nc_inv_ok,
+            "pair_mean_shA": nc_mean,
+            "base_founders_digest_a": prep["base_founders_digest_a"],
+            "base_founders_digest_b": prep["base_founders_digest_b"],
+            "founders_digest_a": prep["nc_founders_digest_a"],
+            "founders_digest_b": prep["nc_founders_digest_b"],
             "fwd": nc_f,
             "rev": nc_r,
         }
@@ -521,12 +536,12 @@ def main() -> None:
         action="store_true",
         help="For pairs with k_founders < n_duel, also run k-vs-k zero-clone sensitivity arenas.",
     )
+    parser.add_argument("--chunk-size", type=int, default=None, help="Optional override for Part 1 chunk length.")
     parser.add_argument("--out-dir", type=Path, default=Path("/content/c28a_v3_ckpt"))
     parser.add_argument("--summary-out", type=Path, default=Path("/content/c28a_v3_summary.json"))
     args = parser.parse_args()
 
     mode = "quick" if args.quick else args.mode
-    train_protocol = f"cycle28a_train_{mode}"
     eval_protocol = f"cycle28a_v3_{mode}"
     git_sha = get_git_sha(ROOT)
     train_code_digest = get_code_digest(ROOT)
@@ -565,6 +580,12 @@ def main() -> None:
         n_duel = 64
         max_probe = 128
 
+    if args.chunk_size is not None:
+        if int(args.chunk_size) <= 0:
+            raise ValueError(f"--chunk-size must be positive, got {args.chunk_size}")
+        chunk = int(args.chunk_size)
+    train_protocol = make_c28a_train_protocol(mode, chunk)
+
     pb = make_preset("exp1a")._replace(
         basal_cost_coeff=0.004,
         move_cost_coeff=0.25,
@@ -592,145 +613,25 @@ def main() -> None:
     part1: list[dict[str, Any]] = []
     max_rr_p1 = 0.0
     all_invariants_ok = True
+    all_noclone_invariants_ok = True
 
     t_train_start = time.perf_counter()
     for cname, cparams in conds:
         seed_rows = []
         for s in seeds:
-            fp, meta = make_run_fingerprint(
-                cname,
-                cparams,
-                shape,
-                s,
-                init_pop,
-                ticks,
-                train_protocol,
+            st, seed_row = run_or_load_c28a_training_seed(
+                cname=cname,
+                cparams=cparams,
+                shape=shape,
+                seed=s,
+                init_pop=init_pop,
+                ticks=ticks,
+                chunk=chunk,
+                mode=mode,
                 git_sha=git_sha,
-                code_digest=train_code_digest,
+                train_code_digest=train_code_digest,
+                out_dir=args.out_dir,
             )
-            cdir = args.out_dir / f"{cname}_s{s}_{fp}"
-            if (cdir / "COMPLETE").is_file():
-                st, seed_row = load_verified_checkpoint_bundle(cdir, shape, cparams, fp, expected_ticks=ticks)
-            else:
-                st = init_world(shape, cparams, seed=s, init_pop=init_pop)
-                init_e = float(st.initial_total_energy)
-                seed_rr = 0.0
-                seed_step_rel_rr = 0.0
-                min_r = float("inf")
-                min_ch = float("inf")
-                min_gf = float("inf")
-                cont_steps = 0
-                seed_inv_ok = True
-                failed_chunk_start: int | None = None
-                failed_chunk_end: int | None = None
-                failed_chunk_end_tick: int | None = None
-                failed_step_offset: int | None = None
-                failed_tick: int | None = None
-                failed_first_field: str | None = None
-                failed_reasons: list[str] = []
-                trajectory: list[dict[str, Any]] = []
-                m: dict[str, Any] = {}
-                done = 0
-                while done < ticks:
-                    step_n = min(chunk, ticks - done)
-                    st, chunk_stats = run_chunk(st, cparams, shape, step_n)
-                    rel_res = compute_state_rel_energy_residual(st, cparams)
-                    inv = check_physical_invariants(
-                        chunk_stats, rel_res, init_total_energy=init_e, chunk_start_tick=done
-                    )
-                    if inv["finite_ok"]:
-                        m = compute_metrics(st, chunk_stats, cparams, shape.world_size)
-                    if inv["abs_rel_residual"] is not None:
-                        seed_rr = max(seed_rr, float(inv["abs_rel_residual"]))
-                    if inv["max_abs_step_rel_residual"] is not None:
-                        seed_step_rel_rr = max(seed_step_rel_rr, float(inv["max_abs_step_rel_residual"]))
-                    if inv["min_cell_r"] is not None:
-                        min_r = min(min_r, float(inv["min_cell_r"]))
-                    if inv["min_corpse_heat"] is not None:
-                        min_ch = min(min_ch, float(inv["min_corpse_heat"]))
-                    if inv["min_graze_flow"] is not None:
-                        min_gf = min(min_gf, float(inv["min_graze_flow"]))
-                    if inv["repro_contention_steps"] is not None:
-                        cont_steps += int(inv["repro_contention_steps"])
-
-                    if inv["ok"] and m and int(m.get("pop", 0)) > 0:
-                        chunk_mech = audit_treatment_mechanics(
-                            shape, cparams, state=st, diag_seed=s * 100000 + done + step_n
-                        )
-                        chunk_rms = chunk_mech["rms_xW"]
-                        chunk_sat = chunk_mech["hidden_sat_frac"]
-                        chunk_depth = chunk_mech["silent_vis_raw_depth_mean"]
-                    else:
-                        chunk_rms = None
-                        chunk_sat = None
-                        chunk_depth = None
-
-                    trajectory.append(
-                        {
-                            "tick": int(st.tick),
-                            "pop": int(m["pop"]) if m else int(np.sum(np.asarray(st.alive, dtype=bool))),
-                            "n_grazer": int(m["n_grazer"]) if m else 0,
-                            "n_predator": int(m["n_predator"]) if m else 0,
-                            "rms_xW": chunk_rms,
-                            "hidden_sat_frac": chunk_sat,
-                            "eff_gate_vis_mean": float(m["gate_vis_mean"]) if m else None,
-                            "raw_gate_vis_mean": float(m["raw_gate_vis_mean"]) if m else None,
-                            "frac_vis_silent": float(m["frac_vis_silent"]) if m else None,
-                            "silent_vis_raw_depth_mean": chunk_depth,
-                            "chunk_abs_rr": inv["abs_rel_residual"],
-                        }
-                    )
-                    done += step_n
-                    if not inv["ok"]:
-                        seed_inv_ok = False
-                        failed_chunk_start = done - step_n
-                        failed_chunk_end = done
-                        failed_chunk_end_tick = int(st.tick)
-                        failed_step_offset = inv.get("first_bad_step_offset")
-                        failed_tick = inv.get("first_bad_tick")
-                        failed_first_field = inv.get("first_bad_field")
-                        failed_reasons = list(inv.get("reasons", []))
-                        print(
-                            f"[ABORT] {cname} seed={s} chunk=[{failed_chunk_start},{failed_chunk_end}] "
-                            f"bad_tick={failed_tick} field={failed_first_field} reasons={failed_reasons}",
-                            file=sys.stderr,
-                        )
-                        break
-
-                seed_row = {
-                    "seed": s,
-                    "fingerprint": fp,
-                    "invariants_ok": seed_inv_ok,
-                    "status": "valid" if seed_inv_ok else "invalid_invariants",
-                    "completed_ticks": done,
-                    "failed_chunk_start": failed_chunk_start,
-                    "failed_chunk_end": failed_chunk_end,
-                    "failed_chunk_end_tick": failed_chunk_end_tick,
-                    "failed_step_offset": failed_step_offset,
-                    "failed_tick": failed_tick,
-                    "failed_first_field": failed_first_field,
-                    "failed_reasons": failed_reasons,
-                    "max_rr": seed_rr,
-                    "max_step_rel_rr": seed_step_rel_rr,
-                    "min_cell_r": min_r if min_r != float("inf") else None,
-                    "min_corpse_heat": min_ch if min_ch != float("inf") else None,
-                    "min_graze_flow": min_gf if min_gf != float("inf") else None,
-                    "repro_contention_steps": cont_steps,
-                    "pop": int(m["pop"]) if m else 0,
-                    "n_grazer": int(m["n_grazer"]) if m else 0,
-                    "n_predator": int(m["n_predator"]) if m else 0,
-                    "g_ortho": float(m["gate_ortho_mean"]) if m else None,
-                    "g_grad": float(m["gate_grad_mean"]) if m else None,
-                    "g_chem": float(m["gate_chem_mean"]) if m else None,
-                    "g_vis": float(m["gate_vis_mean"]) if m else None,
-                    "raw_g_vis": float(m["raw_gate_vis_mean"]) if m else None,
-                    "visible_g_vis": float(m["visible_gate_vis_mean"]) if m else None,
-                    "f_vis_sil": float(m["frac_vis_silent"]) if m else None,
-                    "mean_age": float(m["mean_age"]) if m else None,
-                    "trajectory": trajectory,
-                }
-                save_checkpoint_bundle(st, cdir, meta, seed_row, seed_inv_ok)
-
             max_rr_p1 = max(max_rr_p1, float(seed_row["max_rr"]))
             all_invariants_ok = all_invariants_ok and bool(seed_row["invariants_ok"])
             states[(cname, s)] = st
@@ -823,9 +724,21 @@ def main() -> None:
                     all_reps.append(rep_entry)
                 pair_entries.append(p_res)
                 all_pair_entries.append(p_res)
+                nc = p_res.get("noclone_sensitivity")
+                if nc is not None:
+                    nc_inv = bool(nc.get("invariants_ok", True))
+                    all_noclone_invariants_ok = all_noclone_invariants_ok and nc_inv
+                    all_invariants_ok = all_invariants_ok and nc_inv
+                    for nside in ("fwd", "rev"):
+                        if nc[nside].get("abs_rr") is not None:
+                            rr_p2_list.append(float(nc[nside]["abs_rr"]))
 
             complete_means = [
                 pe["pair_mean_shA"] for pe in pair_entries if pe["pair_status"] == "complete_pair" and pe["pair_mean_shA"] is not None
+            ]
+            nc_entries = [pe["noclone_sensitivity"] for pe in pair_entries if pe.get("noclone_sensitivity") is not None]
+            nc_complete_means = [
+                ne["pair_mean_shA"] for ne in nc_entries if ne["pair_status"] == "complete_pair" and ne["pair_mean_shA"] is not None
             ]
             s_rows.append(
                 {
@@ -833,6 +746,7 @@ def main() -> None:
                     "n_pairs": len(pair_entries),
                     "n_complete_pairs": len(complete_means),
                     "seed_complete_pair_mean_shA": float(np.mean(complete_means)) if complete_means else None,
+                    "noclone_complete_pair_mean_shA": float(np.mean(nc_complete_means)) if nc_complete_means else None,
                     **summarize_duels_strict(seed_reps),
                     "pairs": pair_entries,
                 }
@@ -844,6 +758,21 @@ def main() -> None:
             if sr["seed_complete_pair_mean_shA"] is not None
         ]
         seed_stats = summarize_seed_level_stats(valid_seed_means, popmean=0.5)
+        nc_all = [pe["noclone_sensitivity"] for pe in all_pair_entries if pe.get("noclone_sensitivity") is not None]
+        nc_seed_means = [
+            sr["noclone_complete_pair_mean_shA"]
+            for sr in s_rows
+            if sr["noclone_complete_pair_mean_shA"] is not None
+        ]
+        noclone_summary = {
+            "n_noclone_pairs": len(nc_all),
+            "n_noclone_complete": sum(1 for ne in nc_all if ne["pair_status"] == "complete_pair"),
+            "n_noclone_invalid_invariants": sum(1 for ne in nc_all if ne["pair_status"] == "invalid_invariants"),
+            "n_noclone_double_extinction": sum(1 for ne in nc_all if ne["pair_status"] == "double_extinction"),
+            "n_noclone_partial": sum(1 for ne in nc_all if ne["pair_status"] == "partial_pair"),
+            "noclone_invariants_ok": all(bool(ne["invariants_ok"]) for ne in nc_all),
+            **summarize_seed_level_stats(nc_seed_means, popmean=0.5),
+        }
         part2.append(
             {
                 "pair": f"{ca}_vs_{cb}",
@@ -856,6 +785,7 @@ def main() -> None:
                     1 for pe in all_pair_entries if pe["pair_status"] == "double_extinction"
                 ),
                 "n_invalid_pairs": sum(1 for pe in all_pair_entries if pe["pair_status"] == "invalid_invariants"),
+                "noclone_summary": noclone_summary,
                 **summarize_duels_strict(all_reps),
                 **seed_stats,
                 "seeds": s_rows,
@@ -943,6 +873,7 @@ def main() -> None:
         "code_digest": eval_code_digest,
         "devices": [str(d) for d in jax.devices()],
         "invariants_ok": all_invariants_ok,
+        "all_noclone_invariants_ok": all_noclone_invariants_ok,
         "max_abs_rel_res": max([max_rr_p1, *rr_p2_list]),
         "part1_max_rr": max_rr_p1,
         "part2_max_rr": max(rr_p2_list) if rr_p2_list else None,

@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from evo_lab.analysis import c28a_train
 from evo_lab.analysis.experiment_utils import (
     audit_treatment_mechanics,
     bake_effective_sensory_weights,
@@ -74,7 +75,7 @@ def test_r8_failed_seed_and_duel_strictly_excluded(tmp_path: Path, monkeypatch) 
 
     # End-to-end malformed float NaN at step index 2 (tick 3) of count field bite_hits in full_raw chunk 1:
     # must NOT crash compute_metrics, must abort after chunk 1 with failed_tick==3, and stay excluded from duels/probes
-    orig_run_chunk = run_cycle28a.run_chunk
+    orig_run_chunk = c28a_train.run_chunk
     called = {"first_seed_chunks": 0, "injected": False}
 
     def _inject_chunk(st, params, shape, steps):
@@ -99,7 +100,7 @@ def test_r8_failed_seed_and_duel_strictly_excluded(tmp_path: Path, monkeypatch) 
                 assert m_safe["bite_hits"] is None
         return st_out, cstats
 
-    monkeypatch.setattr(run_cycle28a, "run_chunk", _inject_chunk)
+    monkeypatch.setattr(c28a_train, "run_chunk", _inject_chunk)
     out_dir = tmp_path / "r8_ckpt"
     summary_out = tmp_path / "r8_summary.json"
     monkeypatch.setattr(
@@ -532,11 +533,161 @@ def test_r11_true_mirrored_duel_pair_exact_swap() -> None:
     assert int(np.sum(np.asarray(prep_nc["nc_st_rev"].alive))) == 40
 
 
-def test_t4_determinism_script_quick() -> None:
+def test_t4_determinism_script_quick_and_all_field_sensitivity() -> None:
+    shape = WorldShape(max_agents=32, grid_size=16, world_size=128.0)
+    params = make_preset("exp1a")
+    st = init_world(shape, params, seed=2201, init_pop=24)
+    snap_base = check_t4_determinism.state_snapshot(st, params)
+    snap_same = check_t4_determinism.state_snapshot(st, params)
+    assert snap_base == snap_same
+    assert len(snap_base["field_digests"]) == len(st._fields)
+
+    # Counterexamples: changing a single hidden value, rng_key bit, or cum_heat_out MUST change state_sha256
+    st_hid = st._replace(hidden=st.hidden.at[0, 0].set(st.hidden[0, 0] + jnp.float32(1e-3)))
+    snap_hid = check_t4_determinism.state_snapshot(st_hid, params)
+    assert snap_hid["state_sha256"] != snap_base["state_sha256"]
+    assert check_t4_determinism.diff_snapshots(snap_base, snap_hid) == ["hidden"]
+
+    _, k_alt = jax.random.split(st.rng_key)
+    st_rng = st._replace(rng_key=k_alt)
+    snap_rng = check_t4_determinism.state_snapshot(st_rng, params)
+    assert snap_rng["state_sha256"] != snap_base["state_sha256"]
+    assert check_t4_determinism.diff_snapshots(snap_base, snap_rng) == ["rng_key"]
+
+    st_heat = st._replace(cum_heat_out=st.cum_heat_out + jnp.float32(0.01))
+    snap_heat = check_t4_determinism.state_snapshot(st_heat, params)
+    assert snap_heat["state_sha256"] != snap_base["state_sha256"]
+    assert "cum_heat_out" in check_t4_determinism.diff_snapshots(snap_base, snap_heat)
+
     out = check_t4_determinism.run_determinism_check(quick=True)
     assert out["determinism_ok"] is True
     assert out["conditions"]["deadzone_gate"]["determinism_ok"] is True
     assert out["conditions"]["continuous_gate_matched"]["determinism_ok"] is True
+
+
+def test_phase1_noclone_payload_digest_and_failure_isolation(monkeypatch) -> None:
+    shape = WorldShape(max_agents=32, grid_size=16, world_size=128.0)
+    params = make_preset("exp1a")
+    st_a0 = init_world(shape, params, seed=301, init_pop=12)
+    st_b0 = init_world(shape, params, seed=302, init_pop=12)
+    body_a = np.asarray(st_a0.body_genes, dtype=np.float32).copy()
+    body_b = np.asarray(st_b0.body_genes, dtype=np.float32).copy()
+    body_a[:, 1] = 0.05
+    body_b[:, 1] = 0.10
+    st_a = st_a0._replace(
+        alive=jnp.zeros((32,), dtype=jnp.bool_).at[:3].set(True), body_genes=jnp.asarray(body_a)
+    )
+    st_b = st_b0._replace(
+        alive=jnp.zeros((32,), dtype=jnp.bool_).at[:7].set(True), body_genes=jnp.asarray(body_b)
+    )
+    duel_p = params._replace(freeze_brain=1, evolve_sensor_gates=0)
+
+    # Normal mirrored + noclone run (3 vs 7 pools, 8 slots -> primary 16 agents, noclone 6 agents)
+    res_ok = run_cycle28a._run_mirrored_duel_pair(
+        st_a,
+        params,
+        st_b,
+        params,
+        n_a=8,
+        n_b=8,
+        duel_params=duel_p,
+        shape=shape,
+        ticks=10,
+        seed=2201,
+        pair_idx=0,
+        include_noclone_sensitivity=True,
+    )
+    assert res_ok["pair_status"] == "complete_pair"
+    nc = res_ok["noclone_sensitivity"]
+    assert nc["k_founders"] == 3
+    assert nc["pair_status"] == "complete_pair"
+    assert nc["invariants_ok"] is True
+    assert nc["base_founders_digest_a"] == res_ok["base_founders_digest_a"]
+    assert nc["founders_digest_a"] != res_ok["founders_digest_a"]
+    assert nc["fwd"]["founders_digest_a"] == nc["founders_digest_a"]
+    assert nc["rev"]["founders_digest_a"] == nc["founders_digest_a"]
+
+    # Verify exact initial payload sizes (primary 16 vs noclone 6)
+    prep_check = run_cycle28a.prepare_mirrored_duel_pair(
+        st_a, params, st_b, params, n_a=8, n_b=8, duel_params=duel_p, shape=shape,
+        sample_seed=2201001, perm_seed=2201002, world_seed=2201003, include_noclone_sensitivity=True,
+    )
+    assert int(np.sum(np.asarray(prep_check["st_fwd"].alive))) == 16
+    assert int(np.sum(np.asarray(prep_check["nc_st_fwd"].alive))) == 6
+
+    # Fault injected ONLY on call #3 (noclone fwd arena): sensitivity fails explicitly, primary share unchanged
+    orig_check = run_cycle28a.check_physical_invariants
+    calls = {"n": 0}
+
+    def _fail_only_noclone(chunk_stats, rel_residual, init_total_energy=None, tol=1e-4, chunk_start_tick=None):
+        calls["n"] += 1
+        res = orig_check(
+            chunk_stats, rel_residual, init_total_energy=init_total_energy, tol=tol, chunk_start_tick=chunk_start_tick
+        )
+        if calls["n"] == 3:
+            return {**res, "ok": False, "first_bad_field": "injected_noclone_fail", "reasons": ["injected"]}
+        return res
+
+    monkeypatch.setattr(run_cycle28a, "check_physical_invariants", _fail_only_noclone)
+    res_nc_bad = run_cycle28a._run_mirrored_duel_pair(
+        st_a,
+        params,
+        st_b,
+        params,
+        n_a=8,
+        n_b=8,
+        duel_params=duel_p,
+        shape=shape,
+        ticks=10,
+        seed=2201,
+        pair_idx=0,
+        include_noclone_sensitivity=True,
+    )
+    assert res_nc_bad["pair_status"] == "complete_pair"
+    assert res_nc_bad["pair_mean_shA"] == pytest.approx(res_ok["pair_mean_shA"], abs=1e-12)
+    assert res_nc_bad["noclone_sensitivity"]["pair_status"] == "invalid_invariants"
+    assert res_nc_bad["noclone_sensitivity"]["invariants_ok"] is False
+    assert res_nc_bad["noclone_sensitivity"]["pair_mean_shA"] is None
+
+
+def test_phase1_training_cache_reuse_boundary(tmp_path: Path, monkeypatch) -> None:
+    shape = WorldShape(max_agents=32, grid_size=16, world_size=128.0)
+    cp = make_preset("exp1a")
+    out_dir = tmp_path / "train_cache"
+    train_d = get_code_digest(ROOT)
+
+    chunk_calls = {"n": 0}
+    orig_run_chunk = c28a_train.run_chunk
+
+    def _spy_chunk(st, params, shape_arg, steps):
+        chunk_calls["n"] += 1
+        return orig_run_chunk(st, params, shape_arg, steps)
+
+    monkeypatch.setattr(c28a_train, "run_chunk", _spy_chunk)
+
+    # 1. Cold run trains seed 2201 with chunk=20 (2 chunks)
+    _, r1 = c28a_train.run_or_load_c28a_training_seed(
+        "full_raw", cp, shape, 2201, 24, 40, 20, "quick", "test", train_d, out_dir
+    )
+    assert chunk_calls["n"] == 2
+
+    # 2. Eval-only rerun (same train_d & chunk=20) reuses cache cleanly (0 chunk calls)
+    _, r2 = c28a_train.run_or_load_c28a_training_seed(
+        "full_raw", cp, shape, 2201, 24, 40, 20, "quick", "test", train_d, out_dir
+    )
+    assert chunk_calls["n"] == 2
+    assert r1 == r2
+
+    # 3. Changing chunk-size (20 -> 10) or modifying c28a_train digest rejects/bypasses old cache!
+    _, _ = c28a_train.run_or_load_c28a_training_seed(
+        "full_raw", cp, shape, 2201, 24, 40, 10, "quick", "test", train_d, out_dir
+    )
+    assert chunk_calls["n"] == 6  # 4 more chunks at chunk=10
+
+    _, _ = c28a_train.run_or_load_c28a_training_seed(
+        "full_raw", cp, shape, 2201, 24, 40, 20, "quick", "test", "modified_train_digest", out_dir
+    )
+    assert chunk_calls["n"] == 8  # 2 more chunks when c28a_train code digest changed
 
 
 def test_r14_zero_variance_seed_ttest_returns_null_not_one_and_c30_nan(monkeypatch) -> None:
