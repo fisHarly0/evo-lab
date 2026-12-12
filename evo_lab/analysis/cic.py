@@ -8,7 +8,7 @@ from scipy import stats
 
 from evo_lab.sim.brain import forward_brain
 from evo_lab.sim.config import SimParams, WorldShape
-from evo_lab.sim.state import WorldState, max_internal_energy
+from evo_lab.sim.state import WorldState, effective_sensor_gates, max_internal_energy
 from evo_lab.sim.world import _sample_grid_bilinear
 
 
@@ -49,7 +49,7 @@ def _rollout_isolated_agents(
     Returns actions [M, horizon, 5].
     """
     m = weights.shape[0]
-    g_raw = jnp.where(params.evolve_sensor_gates == 1, jnp.asarray(gates, dtype=jnp.float32), 1.0)
+    g_raw = effective_sensor_gates(jnp.asarray(gates, dtype=jnp.float32), params)
     g_obs = jnp.concatenate(
         [
             g_raw[:, 0:1],

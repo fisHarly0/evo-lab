@@ -469,3 +469,100 @@ def test_evolvable_sensor_gates_and_metabolic_cost() -> None:
     assert float(np.max(np.abs(obs_o[alive, 1:21]))) == 0.0
     assert float(np.max(np.abs(obs_o[alive, 0]))) > 0.0
 
+
+def test_deadzone_silencing_and_toxin_energy_conservation() -> None:
+    from evo_lab.analysis.cic import evaluate_cic
+    from evo_lab.sim.state import effective_sensor_gates
+    from evo_lab.sim.world import build_observations, step_world
+
+    shape = WorldShape(max_agents=64, grid_size=32, world_size=128.0)
+    pdz = make_preset("exp1a")._replace(
+        evolve_sensor_gates=1,
+        init_sensor_gate=0.8,
+        sensor_gate_deadzone=0.35,
+        sense_cost_coeff=0.002,
+    )
+    s0 = init_world(shape, pdz, seed=91, init_pop=32)
+    n = shape.max_agents
+    dx = jnp.zeros((n, n), dtype=jnp.float32)
+    dy = jnp.zeros((n, n), dtype=jnp.float32)
+    dist = jnp.full((n, n), 10.0, dtype=jnp.float32)
+    cos_rel = jnp.ones((n, n), dtype=jnp.float32)
+    sin_rel = jnp.zeros((n, n), dtype=jnp.float32)
+    alive = np.asarray(s0.alive)
+
+    # Gate <= deadzone silences observations, CIC, metrics, and sensing cost identically to 0.0
+    s_dz = s0._replace(sensor_gates=jnp.full((n, 4), 0.34, dtype=jnp.float32))
+    s_zero = s0._replace(sensor_gates=jnp.zeros((n, 4), dtype=jnp.float32))
+    np.testing.assert_allclose(np.asarray(effective_sensor_gates(s_dz.sensor_gates, pdz)), 0.0, atol=1e-6)
+    obs_dz = np.asarray(build_observations(s_dz, pdz, shape, dx, dy, dist, cos_rel, sin_rel))
+    assert float(np.max(np.abs(obs_dz[alive, :21]))) == 0.0
+    cic_dz = evaluate_cic(s_dz, pdz, shape, n_trials=16, horizon=10)
+    assert cic_dz["valid"] is True
+    assert float(cic_dz["cic_l2_c1"]) == 0.0 and float(cic_dz["cic_l2_c2"]) == 0.0
+
+    _, st_0 = run_chunk(s0, pdz, shape, 1)
+    m_dz = compute_metrics(s_dz, st_0, pdz, shape.world_size)
+    assert m_dz["gate_vis_mean"] == 0.0
+    assert m_dz["frac_ortho_silent"] == 1.0 and m_dz["frac_vis_silent"] == 1.0
+
+    # Zero vs sub-deadzone single step spends identical metabolic energy
+    s_dz_1, _ = step_world(s_dz, pdz, shape)
+    s_zero_1, _ = step_world(s_zero, pdz, shape)
+    np.testing.assert_allclose(np.asarray(s_dz_1.energy), np.asarray(s_zero_1.energy), atol=1e-6)
+
+    # Rescaled linear activation above deadzone: (0.675 - 0.35) / 0.65 == 0.5
+    eff_mid = np.asarray(effective_sensor_gates(jnp.full((n, 4), 0.675, dtype=jnp.float32), pdz))
+    np.testing.assert_allclose(eff_mid, 0.5, atol=1e-5)
+
+    # Toxin evolution & poisoning maintain exact energy conservation
+    ptox = make_preset("exp1a")._replace(
+        evolve_toxin=1,
+        init_toxin=0.5,
+        mutation_std_toxin=0.06,
+        toxin_cost_coeff=0.012,
+        toxin_damage_coeff=2.5,
+    )
+    st0 = init_world(shape, ptox, seed=92, init_pop=48)
+    st1, stats_tox = run_chunk(st0, ptox, shape, 150)
+    m_tox = compute_metrics(st1, stats_tox, ptox, shape.world_size)
+    assert abs(m_tox["rel_energy_residual"]) < 1e-5
+    tox_alive = np.asarray(st1.toxin_gene)[np.asarray(st1.alive)]
+    assert float(np.min(tox_alive)) >= 0.0 and float(np.max(tox_alive)) <= 1.0
+    assert 0.0 <= m_tox["toxin_mean"] <= 1.0
+
+    # Direct predator bite against toxic prey inflicts extra energy loss while conserving energy
+    s_pair = init_world(shape, ptox, seed=93, init_pop=2)
+    pair_alive = jnp.zeros((n,), dtype=jnp.bool_).at[:2].set(True)
+    pair_pos = jnp.zeros((n, 2), dtype=jnp.float32).at[0].set(jnp.array([64.0, 64.0])).at[1].set(jnp.array([65.5, 64.0]))
+    pair_hd = jnp.zeros((n,), dtype=jnp.float32)
+    pair_body = s_pair.body_genes.at[0].set(jnp.array([3.5, 0.95, 0.40, 0.1])).at[1].set(jnp.array([2.0, 0.05, 0.40, 0.5]))
+    pair_e = jnp.zeros((n,), dtype=jnp.float32).at[0].set(4.0).at[1].set(40.0)
+    pair_tox = jnp.zeros((n,), dtype=jnp.float32).at[0].set(0.0).at[1].set(1.0)
+    # Bias output[2] (bite) strongly positive via brain weights tail slice
+    w_shape = s_pair.brain_weights.shape[1]
+    pair_w = jnp.zeros((n, w_shape), dtype=jnp.float32).at[0, -10:].set(5.0)
+    from evo_lab.sim.world import compute_total_energy
+
+    s_pair = s_pair._replace(
+        alive=pair_alive,
+        pos=pair_pos,
+        heading=pair_hd,
+        body_genes=pair_body,
+        energy=pair_e,
+        toxin_gene=pair_tox,
+        brain_weights=pair_w,
+        cum_solar_in=jnp.float32(0.0),
+        cum_solar_comp=jnp.float32(0.0),
+        cum_heat_out=jnp.float32(0.0),
+        cum_heat_comp=jnp.float32(0.0),
+    )
+    s_pair = s_pair._replace(initial_total_energy=compute_total_energy(s_pair, ptox))
+    s_poisoned, stats_p = step_world(s_pair, ptox, shape)
+    s_unpoisoned, stats_u = step_world(s_pair, ptox._replace(toxin_damage_coeff=0.0), shape)
+    init_e = max(1e-6, float(s_pair.initial_total_energy))
+    assert abs(float(stats_p.energy_residual)) / init_e < 1e-5
+    assert abs(float(stats_u.energy_residual)) / init_e < 1e-5
+    assert float(s_poisoned.energy[0]) < float(s_unpoisoned.energy[0])
+
+

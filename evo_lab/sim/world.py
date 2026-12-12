@@ -9,6 +9,7 @@ from evo_lab.sim.config import SimParams, WorldShape
 from evo_lab.sim.state import (
     StepStats,
     WorldState,
+    effective_sensor_gates,
     max_internal_energy,
     structural_energy,
 )
@@ -163,6 +164,8 @@ def init_world(
     body_genes = jnp.stack([init_size, init_alpha, init_repro, init_hue], axis=-1)
     init_g = jnp.clip(jnp.float32(params.init_sensor_gate), 0.0, 1.0)
     sensor_gates = jnp.full((n_max, 4), init_g, dtype=jnp.float32)
+    init_tox = jnp.clip(jnp.float32(params.init_toxin), 0.0, 1.0)
+    toxin_gene = jnp.full((n_max,), init_tox, dtype=jnp.float32)
 
     init_energy_val = 0.65 * params.max_internal_energy_per_mass * (2.0 ** 2)
     energy = jnp.where(alive, init_energy_val, 0.0).astype(jnp.float32)
@@ -196,6 +199,7 @@ def init_world(
         body_genes=body_genes,
         neutral_tag=neutral_tag,
         sensor_gates=sensor_gates,
+        toxin_gene=toxin_gene,
         brain_weights=brain_weights,
         hidden=hidden,
         last_actions=last_actions,
@@ -301,7 +305,7 @@ def build_observations(
     prop_obs = jnp.stack([e_frac, speed, bias], axis=-1)  # [N, 3]
 
     obs = jnp.concatenate([env_obs, vision_obs, prop_obs], axis=-1)
-    g_raw = jnp.where(params.evolve_sensor_gates == 1, state.sensor_gates, 1.0)
+    g_raw = effective_sensor_gates(state.sensor_gates, params)
     g_obs = jnp.concatenate(
         [
             g_raw[:, 0:1],
@@ -406,10 +410,14 @@ def step_world(
     bite_cost = params.bite_cost_coeff * bite * jnp.power(size, 1.5)
     emit_cost = params.emit_cost_coeff * (emit_c1 + emit_c2)
     ch_w = jnp.array([1.0, 2.0, 6.0, 12.0], dtype=jnp.float32)
-    active_g = jnp.where(params.evolve_sensor_gates == 1, state.sensor_gates, 1.0)
+    active_g = effective_sensor_gates(state.sensor_gates, params)
     sense_cost = params.sense_cost_coeff * jnp.sum(active_g * ch_w[None, :], axis=-1)
+    toxin_val = jnp.where(params.evolve_toxin == 1, state.toxin_gene, 0.0)
+    toxin_cost = params.toxin_cost_coeff * toxin_val * jnp.power(size, 1.5)
     total_cost = jnp.where(
-        state.alive, (basal_cost + move_cost + bite_cost + emit_cost + sense_cost) * params.dt, 0.0
+        state.alive,
+        (basal_cost + move_cost + bite_cost + emit_cost + sense_cost + toxin_cost) * params.dt,
+        0.0,
     )
 
     energy = state.energy - total_cost
@@ -503,6 +511,21 @@ def step_world(
     bite_hit = has_target & ((extracted_by_attacker + meat_share) > 1e-6)
     bite_target_id = jnp.where(bite_hit, state.agent_id[target_idx], jnp.int32(0))
 
+    # Chemical defense poisoning (exact energy dissipation into heat_step)
+    victim_toxin = jnp.where(
+        (params.evolve_toxin == 1) & has_target,
+        state.toxin_gene[target_idx],
+        0.0,
+    )
+    raw_poison = params.toxin_damage_coeff * victim_toxin * (extracted_by_attacker + meat_share)
+    actual_poison = jnp.where(
+        state.alive,
+        jnp.minimum(jnp.maximum(0.0, energy) + 1.0, raw_poison),
+        0.0,
+    )
+    energy = energy - actual_poison
+    heat_step = heat_step + jnp.sum(actual_poison)
+
     # Strict internal energy cap with exact overflow heat dissipation
     e_cap = max_internal_energy(size, params)
     overflow = jnp.where(state.alive, jnp.maximum(0.0, energy - e_cap), 0.0)
@@ -530,9 +553,17 @@ def step_world(
     bite_target_after_death = jnp.where(alive_after_death, bite_target_id, jnp.int32(0))
 
     # 7. Asexual Reproduction + Gaussian Mutation (bijective rank pairing, zero collisions)
-    k_mut_body, k_jump, k_mut_neutral, k_mut_gate, k_mut_mask, k_mut_brain, k_jitter, k_next = jax.random.split(
-        state.rng_key, 8
-    )
+    (
+        k_mut_body,
+        k_jump,
+        k_mut_neutral,
+        k_mut_gate,
+        k_mut_toxin,
+        k_mut_mask,
+        k_mut_brain,
+        k_jitter,
+        k_next,
+    ) = jax.random.split(state.rng_key, 9)
     n_params = brain_weights_dim = state.brain_weights.shape[1]
 
     body_noise = jax.random.normal(k_mut_body, (n_max, 4), dtype=jnp.float32)
@@ -565,6 +596,16 @@ def step_world(
             1.0,
         ),
         state.sensor_gates,
+    )
+    child_toxin = jnp.where(
+        params.evolve_toxin == 1,
+        jnp.clip(
+            state.toxin_gene
+            + jax.random.normal(k_mut_toxin, (n_max,), dtype=jnp.float32) * params.mutation_std_toxin,
+            0.0,
+            1.0,
+        ),
+        state.toxin_gene,
     )
     child_body = jnp.stack([child_size, child_alpha, child_repro, child_hue], axis=-1)
     child_struct = structural_energy(child_size, params)
@@ -653,6 +694,9 @@ def step_world(
     gates_final = state.sensor_gates.at[slot_order].set(
         jnp.where(valid_pair[:, None], child_gates[parent_order], state.sensor_gates[slot_order])
     )
+    toxin_final = state.toxin_gene.at[slot_order].set(
+        jnp.where(valid_pair, child_toxin[parent_order], state.toxin_gene[slot_order])
+    )
     brain_final = state.brain_weights.at[slot_order].set(
         jnp.where(valid_pair[:, None], child_brain[parent_order], state.brain_weights[slot_order])
     )
@@ -713,6 +757,7 @@ def step_world(
         body_genes=body_final,
         neutral_tag=neutral_tag_final,
         sensor_gates=gates_final,
+        toxin_gene=toxin_final,
         brain_weights=brain_final,
         hidden=hidden_final,
         last_actions=actions_final,

@@ -88,6 +88,12 @@ class SimParams(NamedTuple):
     init_sensor_gate: float = 1.0
     mutation_std_gate: float = 0.08
     sense_cost_coeff: float = 0.0
+    sensor_gate_deadzone: float = 0.0
+    evolve_toxin: int = 0
+    init_toxin: float = 0.0
+    mutation_std_toxin: float = 0.06
+    toxin_cost_coeff: float = 0.0
+    toxin_damage_coeff: float = 0.0
 
 
 def make_preset(name: str) -> SimParams:

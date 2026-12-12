@@ -250,6 +250,11 @@ def load_checkpoint_as_state(
         if "sensor_gates" in npz.files
         else jnp.ones((n_max, 4), dtype=jnp.float32)
     )
+    tox = (
+        jnp.asarray(npz["toxin_gene"], dtype=jnp.float32)
+        if "toxin_gene" in npz.files
+        else jnp.zeros((n_max,), dtype=jnp.float32)
+    )
     fields: dict[str, Any] = {
         "alive": jnp.asarray(npz["alive"], dtype=jnp.bool_),
         "agent_id": jnp.asarray(npz["agent_id"], dtype=jnp.int32),
@@ -280,6 +285,8 @@ def load_checkpoint_as_state(
         fields["neutral_tag"] = neutral
     if hasattr(WorldState, "_fields") and "sensor_gates" in WorldState._fields:
         fields["sensor_gates"] = s_gates
+    if hasattr(WorldState, "_fields") and "toxin_gene" in WorldState._fields:
+        fields["toxin_gene"] = tox
     return WorldState(**fields)
 
 
@@ -616,6 +623,9 @@ def _probe_batch_actions(
     p_np = obs_vec.copy()
     if int(getattr(params, "evolve_sensor_gates", 0)) == 1 and gates is not None:
         g_arr = np.asarray(gates, dtype=np.float32)
+        dz = float(np.clip(float(getattr(params, "sensor_gate_deadzone", 0.0)), 0.0, 0.95))
+        if dz > 0.0:
+            g_arr = np.where(g_arr <= dz, 0.0, (g_arr - dz) / max(1e-6, 1.0 - dz))
         g_mult = np.concatenate(
             [
                 g_arr[:, 0:1],

@@ -8,7 +8,7 @@ import numpy as np
 from evo_lab.analysis.cic import _make_plume_field
 from evo_lab.sim.brain import forward_brain
 from evo_lab.sim.config import SimParams, WorldShape
-from evo_lab.sim.state import WorldState, max_internal_energy
+from evo_lab.sim.state import WorldState, effective_sensor_gates, max_internal_energy
 from evo_lab.sim.world import _sample_grid_bilinear
 
 
@@ -47,7 +47,7 @@ def _run_arena_rollout(
     """Run deterministic non-reproducing arena rollout and return subsampled frames."""
     m = int(weights.shape[0])
     g_raw = jnp.ones((m, 4), dtype=jnp.float32) if gates is None else jnp.asarray(gates, dtype=jnp.float32)
-    g_raw = jnp.where(params.evolve_sensor_gates == 1, g_raw, 1.0)
+    g_raw = effective_sensor_gates(g_raw, params)
     g_obs = jnp.concatenate(
         [
             g_raw[:, 0:1],

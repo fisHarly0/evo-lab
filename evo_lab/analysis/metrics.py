@@ -175,14 +175,37 @@ def compute_metrics(
             if hasattr(state, "sensor_gates")
             else np.ones((pop, 4), dtype=np.float32)
         )
-        gate_ortho_mean = float(np.mean(gates_alive[:, 0]))
-        gate_grad_mean = float(np.mean(gates_alive[:, 1]))
-        gate_chem_mean = float(np.mean(gates_alive[:, 2]))
-        gate_vis_mean = float(np.mean(gates_alive[:, 3]))
-        grz_gate_ortho = float(np.mean(gates_alive[g_mask, 0])) if np.any(g_mask) else -1.0
-        grz_gate_vis = float(np.mean(gates_alive[g_mask, 3])) if np.any(g_mask) else -1.0
-        prd_gate_ortho = float(np.mean(gates_alive[p_mask, 0])) if np.any(p_mask) else -1.0
-        prd_gate_vis = float(np.mean(gates_alive[p_mask, 3])) if np.any(p_mask) else -1.0
+        dz = float(np.clip(float(getattr(params, "sensor_gate_deadzone", 0.0)), 0.0, 0.95))
+        if int(getattr(params, "evolve_sensor_gates", 0)) == 1 and dz > 0.0:
+            eff_gates = np.where(gates_alive <= dz, 0.0, (gates_alive - dz) / max(1e-6, 1.0 - dz))
+        else:
+            eff_gates = gates_alive
+        gate_ortho_mean = float(np.mean(eff_gates[:, 0]))
+        gate_grad_mean = float(np.mean(eff_gates[:, 1]))
+        gate_chem_mean = float(np.mean(eff_gates[:, 2]))
+        gate_vis_mean = float(np.mean(eff_gates[:, 3]))
+        grz_gate_ortho = float(np.mean(eff_gates[g_mask, 0])) if np.any(g_mask) else -1.0
+        grz_gate_vis = float(np.mean(eff_gates[g_mask, 3])) if np.any(g_mask) else -1.0
+        prd_gate_ortho = float(np.mean(eff_gates[p_mask, 0])) if np.any(p_mask) else -1.0
+        prd_gate_vis = float(np.mean(eff_gates[p_mask, 3])) if np.any(p_mask) else -1.0
+        frac_ortho_silent = float(np.mean(eff_gates[:, 0] == 0.0))
+        frac_chem_silent = float(np.mean(eff_gates[:, 2] == 0.0))
+        frac_vis_silent = float(np.mean(eff_gates[:, 3] == 0.0))
+
+        tox_alive = (
+            np.asarray(state.toxin_gene, dtype=np.float32)[alive]
+            if hasattr(state, "toxin_gene")
+            else np.zeros(pop, dtype=np.float32)
+        )
+        toxin_mean = float(np.mean(tox_alive))
+        grz_toxin_mean = float(np.mean(tox_alive[g_mask])) if np.any(g_mask) else -1.0
+        grz_toxin_std = float(np.std(tox_alive[g_mask])) if np.any(g_mask) else -1.0
+        if int(np.sum(g_mask)) >= 4 and float(np.std(tox_alive[g_mask])) > 1e-6:
+            _, hue_toxin_corr = _circular_hue_stats(hue_alive[g_mask], tox_alive[g_mask])
+            _, neu_toxin_corr = _circular_hue_stats(neutral_alive[g_mask], tox_alive[g_mask])
+        else:
+            hue_toxin_corr = 0.0
+            neu_toxin_corr = 0.0
 
         # MODES-inspired phylogeny & trait divergence
         clades_alive = np.asarray(state.clade_id, dtype=np.int32)[alive]
@@ -233,6 +256,14 @@ def compute_metrics(
         grz_gate_vis = -1.0
         prd_gate_ortho = -1.0
         prd_gate_vis = -1.0
+        frac_ortho_silent = -1.0
+        frac_chem_silent = -1.0
+        frac_vis_silent = -1.0
+        toxin_mean = -1.0
+        grz_toxin_mean = -1.0
+        grz_toxin_std = -1.0
+        hue_toxin_corr = 0.0
+        neu_toxin_corr = 0.0
         active_clades = 0
         clade_entropy = 0.0
         mean_age = 0.0
@@ -285,6 +316,14 @@ def compute_metrics(
         "grz_gate_vis": grz_gate_vis,
         "prd_gate_ortho": prd_gate_ortho,
         "prd_gate_vis": prd_gate_vis,
+        "frac_ortho_silent": frac_ortho_silent,
+        "frac_chem_silent": frac_chem_silent,
+        "frac_vis_silent": frac_vis_silent,
+        "toxin_mean": toxin_mean,
+        "grz_toxin_mean": grz_toxin_mean,
+        "grz_toxin_std": grz_toxin_std,
+        "hue_toxin_corr": hue_toxin_corr,
+        "neu_toxin_corr": neu_toxin_corr,
         "oasis_phase": float((tick / params.oasis_drift_period) % 1.0) if params.oasis_drift_period > 0.0 else 0.0,
         "graze_flow": graze_flow,
         "predation_flow": predation_flow,

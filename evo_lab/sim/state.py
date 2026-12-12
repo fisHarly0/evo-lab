@@ -22,6 +22,7 @@ class WorldState(NamedTuple):
     body_genes: jnp.ndarray     # float32 [N, 4] -> [size, trophic_alpha, repro_share, body_hue]
     neutral_tag: jnp.ndarray    # float32 [N] un-sensed neutral circular tag in [0, 1)
     sensor_gates: jnp.ndarray   # float32 [N, 4] -> [g_ortho, g_grad, g_chem, g_vis] in [0, 1]
+    toxin_gene: jnp.ndarray     # float32 [N] heritable chemical defense in [0, 1]
     brain_weights: jnp.ndarray  # float32 [N, P]
     hidden: jnp.ndarray         # float32 [N, H]
     last_actions: jnp.ndarray   # float32 [N, 5]
@@ -63,3 +64,10 @@ def structural_energy(size: jnp.ndarray, params: SimParams) -> jnp.ndarray:
 def max_internal_energy(size: jnp.ndarray, params: SimParams) -> jnp.ndarray:
     """Maximum internal energy storage capacity scaling with body mass."""
     return params.max_internal_energy_per_mass * (size * size)
+
+
+def effective_sensor_gates(gates: jnp.ndarray, params) -> jnp.ndarray:
+    """Apply gate evolution flag and dead-zone thresholded silencing to [N, 4] gates."""
+    dz = jnp.clip(jnp.float32(params.sensor_gate_deadzone), 0.0, 0.95)
+    active = jnp.where(gates <= dz, 0.0, (gates - dz) / jnp.maximum(1e-6, 1.0 - dz))
+    return jnp.where(params.evolve_sensor_gates == 1, active, jnp.ones_like(gates))
