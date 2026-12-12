@@ -1,4 +1,4 @@
-"""Shared experiment fingerprinting, tamper-proof bundle cache, strict sampling, and invariant checks."""
+"""Shared experiment fingerprinting, tamper-proof bundle cache, strict validation, and 28A mechanics."""
 
 from __future__ import annotations
 
@@ -13,9 +13,16 @@ import jax.numpy as jnp
 import numpy as np
 
 from evo_lab.analysis.diagnostics import load_checkpoint_as_state
+from evo_lab.sim.brain import forward_brain
 from evo_lab.sim.config import SimParams, WorldShape
-from evo_lab.sim.state import StepStats, WorldState, max_internal_energy
-from evo_lab.sim.world import compute_total_energy, init_world
+from evo_lab.sim.state import (
+    StepStats,
+    WorldState,
+    effective_obs_channel_multipliers,
+    effective_sensor_gates,
+    max_internal_energy,
+)
+from evo_lab.sim.world import compute_state_observations, compute_total_energy, init_world
 
 
 def get_git_sha(repo_root: Path | None = None) -> str:
@@ -74,6 +81,11 @@ def _canonical_params(params: SimParams) -> dict[str, int | float]:
     return {k: int(v) if isinstance(v, int) else float(v) for k, v in params._asdict().items()}
 
 
+def _compute_core_fingerprint(core: dict[str, Any]) -> str:
+    blob = json.dumps(core, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()[:16]
+
+
 def make_run_fingerprint(
     cond: str,
     params: SimParams,
@@ -99,8 +111,7 @@ def make_run_fingerprint(
         "shape": _canonical_shape(shape),
         "params": _canonical_params(params),
     }
-    blob = json.dumps(core, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    fp = hashlib.sha256(blob).hexdigest()[:16]
+    fp = _compute_core_fingerprint(core)
     meta = {**core, "git_sha": sha, "fingerprint": fp}
     return fp, meta
 
@@ -145,7 +156,7 @@ def _write_ckpt_npz(state: WorldState, ckpt_path: Path) -> str:
 
 
 def save_checkpoint_with_meta(state: WorldState, out_dir: Path, meta: dict[str, Any]) -> None:
-    """Save WorldState alongside canonical metadata JSON including tick and payload digest."""
+    """Save WorldState alongside canonical metadata JSON including tick and mandatory payload digest."""
     out_dir.mkdir(parents=True, exist_ok=True)
     ckpt_path = out_dir / "checkpoint_final.npz"
     ckpt_sha = _write_ckpt_npz(state, ckpt_path)
@@ -196,17 +207,23 @@ def _verify_meta_and_ckpt(
     if not meta_path.is_file() or not ckpt_path.is_file():
         raise FileNotFoundError(f"Missing checkpoint or meta.json in {out_dir}")
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
-    if meta.get("fingerprint") != expected_fingerprint:
+
+    core_keys = ("cond", "protocol", "code_digest", "seed", "init_pop", "ticks", "shape", "params")
+    if any(k not in meta for k in core_keys):
+        raise ValueError(f"Missing canonical metadata fields in {out_dir}")
+    recomputed_fp = _compute_core_fingerprint({k: meta[k] for k in core_keys})
+    if recomputed_fp != expected_fingerprint or meta.get("fingerprint") != expected_fingerprint:
         raise ValueError(
             f"Checkpoint fingerprint mismatch in {out_dir}: "
-            f"got {meta.get('fingerprint')!r}, expected {expected_fingerprint!r}"
+            f"got {meta.get('fingerprint')!r} (recomputed {recomputed_fp!r}), expected {expected_fingerprint!r}"
         )
     if meta.get("params") != _canonical_params(params):
         raise ValueError(f"Checkpoint params mismatch in {out_dir}")
     if meta.get("shape") != _canonical_shape(shape):
         raise ValueError(f"Checkpoint shape mismatch in {out_dir}")
-    if "ckpt_sha256" in meta and _sha256_file(ckpt_path) != meta.get("ckpt_sha256"):
-        raise ValueError(f"Checkpoint payload SHA-256 mismatch in {out_dir}")
+    ckpt_sha = meta.get("ckpt_sha256")
+    if not ckpt_sha or _sha256_file(ckpt_path) != ckpt_sha:
+        raise ValueError(f"Missing or mismatched ckpt_sha256 in {out_dir}")
 
     st = load_checkpoint_as_state(ckpt_path, shape, params)
     target_ticks = int(expected_ticks) if expected_ticks is not None else int(meta["ticks"])
@@ -224,7 +241,7 @@ def load_verified_checkpoint(
     expected_fingerprint: str,
     expected_ticks: int | None = None,
 ) -> WorldState:
-    """Load checkpoint after verifying fingerprint, params, shape, SHA-256, and actual tick."""
+    """Load checkpoint after verifying fingerprint, params, shape, mandatory SHA-256, and actual tick."""
     st, _ = _verify_meta_and_ckpt(out_dir, shape, params, expected_fingerprint, expected_ticks=expected_ticks)
     return st
 
@@ -244,8 +261,9 @@ def load_verified_checkpoint_bundle(
     st, meta = _verify_meta_and_ckpt(out_dir, shape, params, expected_fingerprint, expected_ticks=expected_ticks)
     if meta.get("invariants_ok") is not True:
         raise ValueError(f"Bundle marked invariants_ok=False in {out_dir}")
-    if _sha256_file(summary_path) != meta.get("summary_sha256"):
-        raise ValueError(f"Run summary SHA-256 mismatch in {out_dir}")
+    summary_sha = meta.get("summary_sha256")
+    if not summary_sha or _sha256_file(summary_path) != summary_sha:
+        raise ValueError(f"Missing or mismatched summary_sha256 in {out_dir}")
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     return st, summary
 
@@ -323,6 +341,58 @@ def classify_duel_outcome(n_a: int, n_b: int, init_share_a: float) -> dict[str, 
     }
 
 
+def summarize_duels_strict(all_reps: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate duel results while strictly excluding failed/invalid_invariants and missing pools."""
+    valid_statuses = ("win_A", "win_B", "tie")
+    eval_reps = [
+        r for r in all_reps if r.get("invariants_ok") is True and r.get("shA") is not None and r.get("status") in valid_statuses
+    ]
+    n_invalid = sum(1 for r in all_reps if r.get("invariants_ok") is False or r.get("status") == "invalid_invariants")
+    n_not_eval = sum(1 for r in all_reps if r.get("status") == "not_evaluable")
+    n_dbl_ext = sum(1 for r in all_reps if r.get("invariants_ok") is True and r.get("status") == "double_extinction")
+    n_trophic_loss = sum(1 for r in all_reps if r.get("invariants_ok") is True and r.get("status") == "trophic_loss")
+    n_win_a = sum(1 for r in eval_reps if r.get("status") == "win_A")
+    n_win_b = sum(1 for r in eval_reps if r.get("status") == "win_B")
+    n_tie = sum(1 for r in eval_reps if r.get("status") == "tie")
+    n_exp = sum(1 for r in eval_reps if r.get("expanded_over_init"))
+    return {
+        "n_total": len(all_reps),
+        "n_evaluable": len(eval_reps),
+        "n_invalid_invariants": n_invalid,
+        "n_not_evaluable": n_not_eval,
+        "n_double_extinction": n_dbl_ext,
+        "n_trophic_loss": n_trophic_loss,
+        "n_win_a": n_win_a,
+        "n_win_b": n_win_b,
+        "n_tie": n_tie,
+        "n_expanded": n_exp,
+        "pooled_shA": float(np.mean([r["shA"] for r in eval_reps])) if eval_reps else None,
+        "wins_over_evaluable": f"{n_win_a}/{len(eval_reps)}" if eval_reps else None,
+        "win_rate_over_total": f"{n_win_a}/{len(all_reps)}",
+        "exp_rate_over_total": f"{n_exp}/{len(all_reps)}",
+    }
+
+
+def bake_effective_sensory_weights(
+    weights: np.ndarray,
+    gates: np.ndarray,
+    params: SimParams,
+    obs_dim: int = 24,
+    hidden_dim: int = 16,
+) -> np.ndarray:
+    """Fold per-agent effective observation multipliers directly into w_in for fair shared arenas."""
+    out = np.asarray(weights, dtype=np.float32).copy()
+    mult = np.asarray(
+        effective_obs_channel_multipliers(jnp.asarray(gates, dtype=jnp.float32), params),
+        dtype=np.float32,
+    )
+    n_in = obs_dim * hidden_dim
+    w_in = out[:, :n_in].reshape((-1, obs_dim, hidden_dim))
+    w_in = w_in * mult[:, :, None]
+    out[:, :n_in] = w_in.reshape((-1, n_in))
+    return out
+
+
 def build_shuffled_mixed_state(
     cohorts: list[dict[str, Any]],
     params: SimParams,
@@ -393,7 +463,7 @@ def build_shuffled_mixed_state(
         body_genes=jnp.asarray(body_all, dtype=np.float32),
         neutral_tag=jnp.asarray(neu_all, dtype=np.float32),
         sensor_gates=jnp.asarray(gates_all, dtype=np.float32),
-        toxin_gene=jnp.asarray(tox_all, dtype=jnp.float32),
+        toxin_gene=jnp.asarray(tox_all, dtype=np.float32),
         brain_weights=jnp.asarray(w_all, dtype=np.float32),
         energy=jnp.asarray(e_init, dtype=np.float32),
         cum_solar_in=jnp.float32(0.0),
@@ -410,56 +480,34 @@ def check_physical_invariants(
     init_total_energy: float | None = None,
     tol: float = 1e-4,
 ) -> dict[str, Any]:
-    """Validate unrounded conservation residual, step-level relative peak, finiteness, and non-negativity."""
-    abs_rr = abs(float(rel_residual))
+    """Validate finiteness over ALL StepStats fields, conservation bounds, and non-negativity."""
+    all_fields_finite = all(
+        bool(np.all(np.isfinite(np.asarray(getattr(chunk_stats, f))))) for f in chunk_stats._fields
+    )
+    rel_fin = bool(np.isfinite(float(rel_residual)))
+    init_fin = True if init_total_energy is None else bool(np.isfinite(float(init_total_energy)))
+    finite_ok = bool(all_fields_finite and rel_fin and init_fin)
+
+    abs_rr = abs(float(rel_residual)) if rel_fin else float("inf")
     min_cell_r = float(np.min(np.asarray(chunk_stats.min_cell_r)))
     min_corpse_heat = float(np.min(np.asarray(chunk_stats.min_corpse_heat)))
     min_graze_flow = float(np.min(np.asarray(chunk_stats.min_graze_flow)))
+    min_poison_dmg = float(np.min(np.asarray(chunk_stats.poison_dmg)))
     max_step_res = float(np.max(np.asarray(chunk_stats.max_abs_step_residual)))
     step_rel = (
         float(max_step_res / max(float(init_total_energy), 1e-6))
-        if init_total_energy is not None
+        if (init_total_energy is not None and init_fin)
         else max_step_res
     )
-    graze_flow = float(np.sum(np.asarray(chunk_stats.graze_flow)))
-    predation_flow = float(np.sum(np.asarray(chunk_stats.predation_flow)))
     repro_cont = int(np.sum(np.asarray(chunk_stats.repro_contention)))
     bite_hits = int(np.sum(np.asarray(chunk_stats.bite_hits)))
     poison_dmg = float(np.sum(np.asarray(chunk_stats.poison_dmg)))
     poison_deaths = int(np.sum(np.asarray(chunk_stats.poison_deaths)))
-    poison_deaths_overlap = (
-        int(np.sum(np.asarray(chunk_stats.poison_deaths_overlap)))
-        if hasattr(chunk_stats, "poison_deaths_overlap")
-        else 0
-    )
-    poison_threshold_hits = (
-        int(np.sum(np.asarray(chunk_stats.poison_threshold_hits)))
-        if hasattr(chunk_stats, "poison_threshold_hits")
-        else poison_deaths
-    )
-    predator_assim_flow = (
-        float(np.sum(np.asarray(chunk_stats.predator_assim_flow)))
-        if hasattr(chunk_stats, "predator_assim_flow")
-        else 0.0
-    )
-    predator_on_grazer_assim = (
-        float(np.sum(np.asarray(chunk_stats.predator_on_grazer_assim)))
-        if hasattr(chunk_stats, "predator_on_grazer_assim")
-        else 0.0
-    )
+    poison_deaths_overlap = int(np.sum(np.asarray(chunk_stats.poison_deaths_overlap)))
+    poison_threshold_hits = int(np.sum(np.asarray(chunk_stats.poison_threshold_hits)))
+    predator_assim_flow = float(np.sum(np.asarray(chunk_stats.predator_assim_flow)))
+    predator_on_grazer_assim = float(np.sum(np.asarray(chunk_stats.predator_on_grazer_assim)))
 
-    finite_ok = bool(
-        np.isfinite(abs_rr)
-        and np.isfinite(max_step_res)
-        and np.isfinite(step_rel)
-        and np.isfinite(min_cell_r)
-        and np.isfinite(min_corpse_heat)
-        and np.isfinite(min_graze_flow)
-        and np.isfinite(graze_flow)
-        and np.isfinite(predation_flow)
-        and np.isfinite(poison_dmg)
-        and np.isfinite(predator_assim_flow)
-    )
     ok = bool(
         finite_ok
         and abs_rr < tol
@@ -467,6 +515,7 @@ def check_physical_invariants(
         and min_cell_r >= -1e-9
         and min_corpse_heat >= -1e-9
         and min_graze_flow >= -1e-9
+        and min_poison_dmg >= -1e-9
     )
     return {
         "ok": ok,
@@ -477,6 +526,7 @@ def check_physical_invariants(
         "min_cell_r": min_cell_r,
         "min_corpse_heat": min_corpse_heat,
         "min_graze_flow": min_graze_flow,
+        "min_poison_dmg": min_poison_dmg,
         "repro_contention_steps": repro_cont,
         "bite_hits": bite_hits,
         "poison_dmg": poison_dmg,
@@ -485,4 +535,189 @@ def check_physical_invariants(
         "poison_threshold_hits": poison_threshold_hits,
         "predator_assim_flow": predator_assim_flow,
         "predator_on_grazer_assim": predator_on_grazer_assim,
+    }
+
+
+def _first_layer_group_rms(obs_alive: np.ndarray, weights_alive: np.ndarray, obs_dim: int, hidden_dim: int) -> dict[str, float]:
+    n_in = obs_dim * hidden_dim
+    w_in = weights_alive[:, :n_in].reshape((-1, obs_dim, hidden_dim))
+    groups = {
+        "ortho": [0],
+        "grad": [1, 2],
+        "res_all": [0, 1, 2],
+        "chem": list(range(3, 9)),
+        "vis": list(range(9, 21)),
+        "ext_all": list(range(0, 21)),
+        "prop": [21, 22, 23],
+    }
+    out: dict[str, float] = {}
+    for name, cols in groups.items():
+        contrib = np.einsum("nc,nch->nh", obs_alive[:, cols], w_in[:, cols, :])
+        out[name] = float(np.sqrt(np.mean(contrib * contrib)))
+    return out
+
+
+def calibrate_obs_group_scales(
+    shape: WorldShape,
+    base_params: SimParams,
+    calib_seeds: tuple[int, ...] = (82001, 82002, 82003, 82004, 82005),
+    init_pop: int = 128,
+    target_group_rms: float = 0.15,
+) -> dict[str, Any]:
+    """Calibrate obs_scale_{ortho,grad,vis} on independent seeds to equalize RMS(x_g W_g)."""
+    unscaled = base_params._replace(
+        obs_scale_ortho=1.0,
+        obs_scale_grad=1.0,
+        obs_scale_chem=1.0,
+        obs_scale_vis=1.0,
+        obs_channel_mask=0,
+        sensor_blind=0,
+        evolve_sensor_gates=0,
+    )
+    res_list: list[float] = []
+    vis_list: list[float] = []
+    ortho_list: list[float] = []
+    grad_list: list[float] = []
+    prop_list: list[float] = []
+    for s in calib_seeds:
+        st = init_world(shape, unscaled, seed=int(s), init_pop=init_pop)
+        alive = np.asarray(st.alive, dtype=bool)
+        obs = np.asarray(compute_state_observations(st, unscaled, shape), dtype=np.float32)[alive]
+        wt = np.asarray(st.brain_weights, dtype=np.float32)[alive]
+        rms = _first_layer_group_rms(obs, wt, shape.obs_dim, shape.hidden_dim)
+        res_list.append(rms["res_all"])
+        vis_list.append(rms["vis"])
+        ortho_list.append(rms["ortho"])
+        grad_list.append(rms["grad"])
+        prop_list.append(rms["prop"])
+
+    mean_res = float(np.mean(res_list))
+    mean_vis = float(np.mean(vis_list))
+    s_res = float(target_group_rms / max(1e-6, mean_res))
+    s_vis = float(target_group_rms / max(1e-6, mean_vis))
+    return {
+        "calib_seeds": list(calib_seeds),
+        "target_group_rms": float(target_group_rms),
+        "raw_rms_res_all_mean": mean_res,
+        "raw_rms_ortho_mean": float(np.mean(ortho_list)),
+        "raw_rms_grad_mean": float(np.mean(grad_list)),
+        "raw_rms_vis_mean": mean_vis,
+        "raw_rms_prop_mean": float(np.mean(prop_list)),
+        "obs_scale_ortho": s_res,
+        "obs_scale_grad": s_res,
+        "obs_scale_chem": 1.0,
+        "obs_scale_vis": s_vis,
+    }
+
+
+def audit_treatment_mechanics(
+    shape: WorldShape,
+    cond_params: SimParams,
+    state: WorldState | None = None,
+    diag_seed: int = 82006,
+    init_pop: int = 128,
+) -> dict[str, Any]:
+    """Measure effective gains, RMS(x_g W_g), split mutation counts, and parent-child action delta."""
+    st = state if state is not None else init_world(shape, cond_params, seed=diag_seed, init_pop=init_pop)
+    alive = np.asarray(st.alive, dtype=bool)
+    n_alive = int(np.sum(alive))
+    obs_all = np.asarray(compute_state_observations(st, cond_params, shape), dtype=np.float32)
+    obs_alive = obs_all[alive]
+    wt_all = np.asarray(st.brain_weights, dtype=np.float32)
+    wt_alive = wt_all[alive]
+    gates_alive = np.asarray(
+        effective_sensor_gates(st.sensor_gates, cond_params), dtype=np.float32
+    )[alive]
+    mult_alive = np.asarray(
+        effective_obs_channel_multipliers(st.sensor_gates, cond_params), dtype=np.float32
+    )[alive]
+
+    rms = _first_layer_group_rms(obs_alive, wt_alive, shape.obs_dim, shape.hidden_dim)
+    vis_res_ratio = float(rms["vis"] / max(1e-9, rms["res_all"]))
+
+    # Exact reproduction-equivalent mutation draw and parent-child action perturbation
+    n_params = int(wt_all.shape[1])
+    ext_len = (shape.obs_dim - 3) * shape.hidden_dim
+    in_len = shape.obs_dim * shape.hidden_dim
+    base_rate = float(np.clip(float(cond_params.mutation_rate_brain), 0.0, 1.0))
+    ext_rate = (
+        float(np.clip(float(cond_params.ext_input_mutation_rate), 0.0, 1.0))
+        if float(cond_params.ext_input_mutation_rate) >= 0.0
+        else base_rate
+    )
+    exp_mut_ext = float(ext_len * ext_rate) if int(cond_params.freeze_brain) == 0 else 0.0
+    exp_mut_prop = float((in_len - ext_len) * base_rate) if int(cond_params.freeze_brain) == 0 else 0.0
+    exp_mut_rec_out = float((n_params - in_len) * base_rate) if int(cond_params.freeze_brain) == 0 else 0.0
+
+    _, _, _, k_mut_gate, _, k_mut_mask, k_mut_brain, _, _, _, _ = jax.random.split(
+        jax.random.PRNGKey(diag_seed + 17), 11
+    )
+    param_idx = jnp.arange(n_params, dtype=jnp.int32)
+    p_mut = jnp.where(param_idx < ext_len, jnp.float32(ext_rate), jnp.float32(base_rate))
+    mut_mask = np.asarray(
+        jax.random.bernoulli(k_mut_mask, p=p_mut[None, :], shape=(n_alive, n_params)).astype(jnp.float32)
+    )
+    brain_noise = np.asarray(
+        jax.random.normal(k_mut_brain, (n_alive, n_params), dtype=jnp.float32) * cond_params.mutation_std_brain
+    )
+    if int(cond_params.freeze_brain) == 1:
+        mut_mask.fill(0.0)
+    child_wt = wt_alive + mut_mask * brain_noise
+
+    emp_mut_ext = float(np.mean(np.sum(mut_mask[:, :ext_len], axis=1)))
+    emp_mut_prop = float(np.mean(np.sum(mut_mask[:, ext_len:in_len], axis=1)))
+    emp_mut_rec_out = float(np.mean(np.sum(mut_mask[:, in_len:], axis=1)))
+
+    if int(cond_params.evolve_sensor_gates) == 1 and float(cond_params.mutation_std_gate) > 0.0:
+        g_noise = np.asarray(
+            jax.random.normal(k_mut_gate, (n_alive, 4), dtype=jnp.float32) * cond_params.mutation_std_gate
+        )
+        raw_g_child = np.clip(np.asarray(st.sensor_gates, dtype=np.float32)[alive] + g_noise, 0.0, 1.0)
+        child_obs = obs_alive.copy()
+        # Re-scale child observations using ratio of child vs parent multipliers where parent > 0
+        mult_child = np.asarray(
+            effective_obs_channel_multipliers(jnp.asarray(raw_g_child, dtype=jnp.float32), cond_params),
+            dtype=np.float32,
+        )
+        st_child_dummy = st._replace(
+            sensor_gates=jnp.asarray(st.sensor_gates, dtype=jnp.float32).at[jnp.flatnonzero(alive)].set(
+                jnp.asarray(raw_g_child, dtype=jnp.float32)
+            )
+        )
+        child_obs = np.asarray(compute_state_observations(st_child_dummy, cond_params, shape), dtype=np.float32)[alive]
+        _ = mult_child
+    else:
+        child_obs = obs_alive
+
+    h_in = jnp.zeros((n_alive, shape.hidden_dim), dtype=jnp.float32)
+    fwd = jax.vmap(lambda o, h, wt: forward_brain(o, h, wt, shape.obs_dim, shape.hidden_dim, shape.act_dim))
+    act_p, _ = fwd(jnp.asarray(obs_alive), h_in, jnp.asarray(wt_alive))
+    act_c, _ = fwd(jnp.asarray(child_obs), h_in, jnp.asarray(child_wt))
+    act_p_np = np.asarray(act_p, dtype=np.float32)
+    act_c_np = np.asarray(act_c, dtype=np.float32)
+    l2_delta = np.linalg.norm(act_c_np - act_p_np, axis=-1)
+
+    return {
+        "n_alive": n_alive,
+        "eff_gate_mean": [float(x) for x in np.mean(gates_alive, axis=0)],
+        "eff_mult_ortho": float(np.mean(mult_alive[:, 0])),
+        "eff_mult_grad": float(np.mean(mult_alive[:, 1:3])),
+        "eff_mult_vis": float(np.mean(mult_alive[:, 9:21])),
+        "eff_mult_prop": float(np.mean(mult_alive[:, 21:24])),
+        "obs_rms_ext": float(np.sqrt(np.mean(obs_alive[:, :21] ** 2))),
+        "rms_xW": rms,
+        "vis_to_res_rms_ratio": vis_res_ratio,
+        "expected_mut_counts": {
+            "w_in_ext": exp_mut_ext,
+            "w_in_prop": exp_mut_prop,
+            "w_rec_out": exp_mut_rec_out,
+        },
+        "empirical_mut_counts": {
+            "w_in_ext": emp_mut_ext,
+            "w_in_prop": emp_mut_prop,
+            "w_rec_out": emp_mut_rec_out,
+        },
+        "parent_child_l2_action_delta": float(np.mean(l2_delta)),
+        "parent_child_abs_thrust_delta": float(np.mean(np.abs(act_c_np[:, 0] - act_p_np[:, 0]))),
+        "parent_child_abs_turn_delta": float(np.mean(np.abs(act_c_np[:, 1] - act_p_np[:, 1]))),
     }

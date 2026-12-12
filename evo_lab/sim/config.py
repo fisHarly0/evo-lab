@@ -94,6 +94,11 @@ class SimParams(NamedTuple):
     mutation_std_toxin: float = 0.06
     toxin_cost_coeff: float = 0.0
     toxin_damage_coeff: float = 0.0
+    obs_scale_ortho: float = 1.0
+    obs_scale_grad: float = 1.0
+    obs_scale_chem: float = 1.0
+    obs_scale_vis: float = 1.0
+    ext_input_mutation_rate: float = -1.0  # <0 uses mutation_rate_brain everywhere; >=0 overrides w_in[0:21]
 
 
 def make_preset(name: str) -> SimParams:

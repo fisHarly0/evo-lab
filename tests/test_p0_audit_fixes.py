@@ -36,7 +36,7 @@ from evo_lab.io.recorder import RunRecorder
 from evo_lab.sim.config import WorldShape, make_preset
 from evo_lab.sim.state import StepStats
 from evo_lab.sim.world import build_observations, compute_total_energy, init_world, run_chunk, step_world
-from scripts.run_cycle29 import _run_or_load_tox_seed, predator_aposematism_probe
+from evo_lab.analysis.tox_eval import predator_aposematism_probe, run_or_load_tox_seed
 
 
 def test_r3_reproduction_fairness_six_parents_and_clone_symmetry() -> None:
@@ -446,18 +446,18 @@ def test_p01_cache_cold_warm_partial_identity_and_tamper_rejection(tmp_path: Pat
     )
     out_dir = tmp_path / "cache_test"
 
-    _, cold_2101 = _run_or_load_tox_seed(
+    _, cold_2101 = run_or_load_tox_seed(
         "tox_strong", params, shape, 2101, 24, 30, 15, "p01_test", "p01", digest, out_dir, 16
     )
-    _, cold_2102 = _run_or_load_tox_seed(
+    _, cold_2102 = run_or_load_tox_seed(
         "tox_strong", params, shape, 2102, 24, 30, 15, "p01_test", "p01", digest, out_dir, 16
     )
 
     # Full cache hit must match cold scientific fields identically
-    _, warm_2101 = _run_or_load_tox_seed(
+    _, warm_2101 = run_or_load_tox_seed(
         "tox_strong", params, shape, 2101, 24, 30, 15, "p01_test", "p01", digest, out_dir, 16
     )
-    _, warm_2102 = _run_or_load_tox_seed(
+    _, warm_2102 = run_or_load_tox_seed(
         "tox_strong", params, shape, 2102, 24, 30, 15, "p01_test", "p01", digest, out_dir, 16
     )
     assert warm_2101 == cold_2101
@@ -471,10 +471,10 @@ def test_p01_cache_cold_warm_partial_identity_and_tamper_rejection(tmp_path: Pat
     import shutil
 
     shutil.rmtree(cdir_2102)
-    _, part_2101 = _run_or_load_tox_seed(
+    _, part_2101 = run_or_load_tox_seed(
         "tox_strong", params, shape, 2101, 24, 30, 15, "p01_test", "p01", digest, out_dir, 16
     )
-    _, part_2102 = _run_or_load_tox_seed(
+    _, part_2102 = run_or_load_tox_seed(
         "tox_strong", params, shape, 2102, 24, 30, 15, "p01_test", "p01", digest, out_dir, 16
     )
     assert part_2101 == cold_2101
@@ -490,7 +490,7 @@ def test_p01_cache_cold_warm_partial_identity_and_tamper_rejection(tmp_path: Pat
 
     # Tampered NPZ bytes must fail SHA-256 verification
     (cdir_2102 / "checkpoint_final.npz").write_bytes(b"corrupted")
-    with pytest.raises(ValueError, match="SHA-256"):
+    with pytest.raises(ValueError, match="ckpt_sha256"):
         load_verified_checkpoint_bundle(cdir_2102, shape, params, fp_2102, expected_ticks=30)
 
 

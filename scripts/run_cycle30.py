@@ -1,4 +1,4 @@
-"""Cycle 30 experiment runner [ARC B FROZEN / P0.1-HARDENED PENDING DIRECTION-1 COMPLETION]."""
+"""Cycle 30 experiment runner [ARC B FROZEN / P0.2-HARDENED PENDING DIRECTION-1 COMPLETION]."""
 
 from __future__ import annotations
 
@@ -24,10 +24,10 @@ from evo_lab.analysis.experiment_utils import (
     sample_trophic_pool,
 )
 from evo_lab.analysis.metrics import compute_metrics
+from evo_lab.analysis.tox_eval import run_or_load_tox_seed
 from evo_lab.sim.config import SimParams, WorldShape, make_preset
 from evo_lab.sim.state import WorldState
 from evo_lab.sim.world import run_chunk
-from scripts.run_cycle29 import _run_or_load_tox_seed
 
 HUE_WEIGHT_ROWS = [11, 12, 15, 16, 19, 20]
 
@@ -112,7 +112,11 @@ def _run_predator_duel(
     n_ca = int(np.sum(alive_e & (clades_e == 1)))
     n_cb = int(np.sum(alive_e & (clades_e == 2)))
 
-    if n_ca == 0 and n_cb == 0:
+    if not inv["ok"]:
+        status = "invalid_invariants"
+        sh_prd_a = None
+        win_a = None
+    elif n_ca == 0 and n_cb == 0:
         status = "double_extinction"
         sh_prd_a = None
         win_a = None
@@ -168,6 +172,8 @@ def main() -> None:
         t_cost = args.toxin_cost
     if args.toxin_damage is not None:
         t_dmg = args.toxin_damage
+    if t_cost < 0.0 or t_dmg < 0.0:
+        raise ValueError(f"toxin_cost ({t_cost}) and toxin_damage ({t_dmg}) must be non-negative")
 
     protocol = "cycle30_quick" if args.quick else "cycle30_full"
     git_sha = get_git_sha(ROOT)
@@ -205,6 +211,7 @@ def main() -> None:
     ]
 
     states: dict[tuple[str, int], WorldState] = {}
+    valid_flags: dict[tuple[str, int], bool] = {}
     part1: list[dict[str, Any]] = []
     max_rr_p1 = 0.0
     all_invariants_ok = True
@@ -212,28 +219,32 @@ def main() -> None:
     for cname, cparams in conds:
         s_rows = []
         for s in seeds:
-            st, seed_row = _run_or_load_tox_seed(
+            st, seed_row = run_or_load_tox_seed(
                 cname, cparams, shape, s, init_pop, ticks, chunk, protocol, git_sha, code_digest, args.out_dir, max_preds
             )
             max_rr_p1 = max(max_rr_p1, float(seed_row["max_rr"]))
             all_invariants_ok = all_invariants_ok and bool(seed_row["invariants_ok"])
             states[(cname, s)] = st
+            valid_flags[(cname, s)] = bool(seed_row["invariants_ok"])
             s_rows.append(seed_row)
 
-        def _mean_non_null(key: str) -> float | None:
-            vals = [r[key] for r in s_rows if r[key] is not None]
+        valid_rows = [r for r in s_rows if r["invariants_ok"]]
+
+        def _mean_valid_non_null(key: str) -> float | None:
+            vals = [r[key] for r in valid_rows if r[key] is not None]
             return float(np.mean(vals)) if vals else None
 
         pooled = {
-            "pop": float(np.mean([r["pop"] for r in s_rows])),
-            "n_grz": float(np.mean([r["n_grz"] for r in s_rows])),
-            "n_prd": float(np.mean([r["n_prd"] for r in s_rows])),
-            "grz_toxin_mean": _mean_non_null("grz_toxin_mean"),
-            "grz_toxin_std": _mean_non_null("grz_toxin_std"),
-            "hue_toxin_corr": _mean_non_null("hue_toxin_corr"),
-            "neu_toxin_corr": _mean_non_null("neu_toxin_corr"),
-            "d_hue_tox_pal": _mean_non_null("d_hue_tox_pal"),
-            "d_neu_tox_pal": _mean_non_null("d_neu_tox_pal"),
+            "n_valid_seeds": len(valid_rows),
+            "pop": _mean_valid_non_null("pop"),
+            "n_grz": _mean_valid_non_null("n_grz"),
+            "n_prd": _mean_valid_non_null("n_prd"),
+            "grz_toxin_mean": _mean_valid_non_null("grz_toxin_mean"),
+            "grz_toxin_std": _mean_valid_non_null("grz_toxin_std"),
+            "hue_toxin_corr": _mean_valid_non_null("hue_toxin_corr"),
+            "neu_toxin_corr": _mean_valid_non_null("neu_toxin_corr"),
+            "d_hue_tox_pal": _mean_valid_non_null("d_hue_tox_pal"),
+            "d_neu_tox_pal": _mean_valid_non_null("d_neu_tox_pal"),
         }
         part1.append({"cond": cname, "pooled": pooled, "seeds": s_rows})
 
@@ -262,18 +273,33 @@ def main() -> None:
         for s in seeds:
             r_rows = []
             for r in range(reps):
-                res = _run_predator_duel(
-                    states[("sighted_full", s)],
-                    states[(opp_cond, s)],
-                    n_prd_each,
-                    n_grz_shared,
-                    dparams,
-                    shape,
-                    duel_ticks,
-                    seed=s * 100 + r,
-                    opp_sensor_gate_zero=gate_zero,
-                    opp_mask_hue_weights=mask_hue,
-                )
+                if not (valid_flags[("sighted_full", s)] and valid_flags[(opp_cond, s)]):
+                    res = {
+                        "status": "invalid_invariants",
+                        "reason": f"S_ok={valid_flags[('sighted_full', s)]}|O_ok={valid_flags[(opp_cond, s)]}",
+                        "n_prdA": None,
+                        "n_prdB": None,
+                        "n_clA": None,
+                        "n_clB": None,
+                        "sh_prdA": None,
+                        "win_a": None,
+                        "abs_rr": None,
+                        "step_rel_rr": None,
+                        "invariants_ok": False,
+                    }
+                else:
+                    res = _run_predator_duel(
+                        states[("sighted_full", s)],
+                        states[(opp_cond, s)],
+                        n_prd_each,
+                        n_grz_shared,
+                        dparams,
+                        shape,
+                        duel_ticks,
+                        seed=s * 100 + r,
+                        opp_sensor_gate_zero=gate_zero,
+                        opp_mask_hue_weights=mask_hue,
+                    )
                 if res["abs_rr"] is not None:
                     rr_p2_list.append(float(res["abs_rr"]))
                 if res["invariants_ok"] is not None:
@@ -282,12 +308,15 @@ def main() -> None:
                 r_rows.append(rep_entry)
                 all_reps.append(rep_entry)
 
-            eval_r = [x for x in r_rows if x["sh_prdA"] is not None]
-            n_win_r = sum(1 for x in r_rows if x["status"] == "win_A")
+            eval_r = [
+                x for x in r_rows if x["invariants_ok"] is True and x["sh_prdA"] is not None and x["status"] in ("win_A", "win_B", "tie")
+            ]
+            n_win_r = sum(1 for x in eval_r if x["status"] == "win_A")
             s_rows.append(
                 {
                     "seed": s,
                     "n_evaluable": len(eval_r),
+                    "n_invalid_invariants": sum(1 for x in r_rows if x["invariants_ok"] is False),
                     "n_not_evaluable": sum(1 for x in r_rows if x["status"] == "not_evaluable"),
                     "n_double_extinction": sum(1 for x in r_rows if x["status"] == "double_extinction"),
                     "n_trophic_loss": sum(1 for x in r_rows if x["status"] == "trophic_loss"),
@@ -298,13 +327,16 @@ def main() -> None:
                 }
             )
 
-        eval_all = [x for x in all_reps if x["sh_prdA"] is not None]
-        n_win_a = sum(1 for x in all_reps if x["status"] == "win_A")
+        eval_all = [
+            x for x in all_reps if x["invariants_ok"] is True and x["sh_prdA"] is not None and x["status"] in ("win_A", "win_B", "tie")
+        ]
+        n_win_a = sum(1 for x in eval_all if x["status"] == "win_A")
         part2.append(
             {
                 "duel": dname,
                 "n_total": len(all_reps),
                 "n_evaluable": len(eval_all),
+                "n_invalid_invariants": sum(1 for x in all_reps if x["invariants_ok"] is False),
                 "n_not_evaluable": sum(1 for x in all_reps if x["status"] == "not_evaluable"),
                 "n_double_extinction": sum(1 for x in all_reps if x["status"] == "double_extinction"),
                 "n_trophic_loss": sum(1 for x in all_reps if x["status"] == "trophic_loss"),

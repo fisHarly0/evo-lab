@@ -623,41 +623,18 @@ def _probe_batch_actions(
     import jax
     import jax.numpy as jnp
     from evo_lab.sim.brain import forward_brain
+    from evo_lab.sim.state import effective_obs_channel_multipliers
 
     m = int(weights.shape[0])
     h = jnp.zeros((m, shape.hidden_dim), dtype=jnp.float32)
-    w_np = warmup_obs.copy()
-    p_np = obs_vec.copy()
-    if int(getattr(params, "evolve_sensor_gates", 0)) == 1 and gates is not None:
-        g_arr = np.asarray(gates, dtype=np.float32)
-        dz = float(np.clip(float(getattr(params, "sensor_gate_deadzone", 0.0)), 0.0, 0.95))
-        if dz > 0.0:
-            g_arr = np.where(g_arr <= dz, 0.0, (g_arr - dz) / max(1e-6, 1.0 - dz))
-        g_mult = np.concatenate(
-            [
-                g_arr[:, 0:1],
-                np.repeat(g_arr[:, 1:2], 2, axis=-1),
-                np.repeat(g_arr[:, 2:3], 6, axis=-1),
-                np.repeat(g_arr[:, 3:4], 12, axis=-1),
-                np.ones((m, 3), dtype=np.float32),
-            ],
-            axis=-1,
-        )
-        w_np = w_np * g_mult
-        p_np = p_np * g_mult
-    mask_idx = int(getattr(params, "obs_channel_mask", 0))
-    if mask_idx == 1:
-        w_np[:, 3:21] = 0.0
-        p_np[:, 3:21] = 0.0
-    elif mask_idx == 2:
-        w_np[:, :9] = 0.0
-        p_np[:, :9] = 0.0
-    elif mask_idx == 3:
-        w_np[:, 1:21] = 0.0
-        p_np[:, 1:21] = 0.0
-    if int(getattr(params, "sensor_blind", 0)) == 1:
-        w_np[:, :21] = 0.0
-        p_np[:, :21] = 0.0
+    g_arr = (
+        jnp.asarray(gates, dtype=jnp.float32)
+        if gates is not None
+        else jnp.ones((m, 4), dtype=jnp.float32)
+    )
+    g_mult = np.asarray(effective_obs_channel_multipliers(g_arr, params), dtype=np.float32)
+    w_np = warmup_obs * g_mult
+    p_np = obs_vec * g_mult
     memless = int(getattr(params, "memoryless_brain", 0)) == 1
     w_obs = jnp.asarray(w_np, dtype=jnp.float32)
     p_obs = jnp.asarray(p_np, dtype=jnp.float32)

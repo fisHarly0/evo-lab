@@ -27,6 +27,7 @@ from evo_lab.analysis.experiment_utils import (
     make_run_fingerprint,
     sample_trophic_pool,
     save_checkpoint_bundle,
+    summarize_duels_strict,
 )
 from evo_lab.analysis.metrics import compute_metrics
 from evo_lab.sim.config import SimParams, WorldShape, make_preset
@@ -119,27 +120,7 @@ def _run_pair_duel(
 
 
 def _summarize_duels(all_reps: list[dict[str, Any]]) -> dict[str, Any]:
-    eval_reps = [r for r in all_reps if r["shA"] is not None]
-    n_not_eval = sum(1 for r in all_reps if r["status"] == "not_evaluable")
-    n_dbl_ext = sum(1 for r in all_reps if r["status"] == "double_extinction")
-    n_win_a = sum(1 for r in all_reps if r["status"] == "win_A")
-    n_win_b = sum(1 for r in all_reps if r["status"] == "win_B")
-    n_tie = sum(1 for r in all_reps if r["status"] == "tie")
-    n_exp = sum(1 for r in eval_reps if r["expanded_over_init"])
-    return {
-        "n_total": len(all_reps),
-        "n_evaluable": len(eval_reps),
-        "n_not_evaluable": n_not_eval,
-        "n_double_extinction": n_dbl_ext,
-        "n_win_a": n_win_a,
-        "n_win_b": n_win_b,
-        "n_tie": n_tie,
-        "n_expanded": n_exp,
-        "pooled_shA": float(np.mean([r["shA"] for r in eval_reps])) if eval_reps else None,
-        "wins_over_evaluable": f"{n_win_a}/{len(eval_reps)}" if eval_reps else None,
-        "win_rate_over_total": f"{n_win_a}/{len(all_reps)}",
-        "exp_rate_over_total": f"{n_exp}/{len(all_reps)}",
-    }
+    return summarize_duels_strict(all_reps)
 
 
 def main() -> None:
@@ -208,6 +189,7 @@ def main() -> None:
     cond_map = {name: (p, ov) for name, p, ov in conds}
 
     states: dict[tuple[str, int], WorldState] = {}
+    valid_seed_flags: dict[tuple[str, int], bool] = {}
     part1: list[dict[str, Any]] = []
     max_rr_p1 = 0.0
     all_invariants_ok = True
@@ -278,6 +260,7 @@ def main() -> None:
                 all_invariants_ok = all_invariants_ok and seed_inv_ok
 
             states[(cname, s)] = st
+            valid_seed_flags[(cname, s)] = bool(seed_row["invariants_ok"])
             seed_rows.append(seed_row)
         part1.append({"cond": cname, "seeds": seed_rows})
 
@@ -310,18 +293,33 @@ def main() -> None:
         for s in seeds:
             r_rows = []
             for r in range(reps):
-                res = _run_pair_duel(
-                    states[(ca, s)],
-                    states[(cb, s)],
-                    n_duel,
-                    n_duel,
-                    dp,
-                    shape,
-                    duel_ticks,
-                    seed=s * 100 + r,
-                    gate_override_a=ov_a,
-                    gate_override_b=ov_b,
-                )
+                if not (valid_seed_flags[(ca, s)] and valid_seed_flags[(cb, s)]):
+                    res = {
+                        "status": "invalid_invariants",
+                        "reason": f"A_ok={valid_seed_flags[(ca, s)]}|B_ok={valid_seed_flags[(cb, s)]}",
+                        "init_share_a": 0.5,
+                        "nA": None,
+                        "nB": None,
+                        "shA": None,
+                        "win_a": None,
+                        "expanded_over_init": None,
+                        "abs_rr": None,
+                        "step_rel_rr": None,
+                        "invariants_ok": False,
+                    }
+                else:
+                    res = _run_pair_duel(
+                        states[(ca, s)],
+                        states[(cb, s)],
+                        n_duel,
+                        n_duel,
+                        dp,
+                        shape,
+                        duel_ticks,
+                        seed=s * 100 + r,
+                        gate_override_a=ov_a,
+                        gate_override_b=ov_b,
+                    )
                 if res["abs_rr"] is not None:
                     rr_p2_list.append(float(res["abs_rr"]))
                 if res["invariants_ok"] is not None:
@@ -362,18 +360,33 @@ def main() -> None:
         for s in seeds:
             r_rows = []
             for r in range(reps):
-                res = _run_pair_duel(
-                    states[(inv_name, s)],
-                    states[(res_name, s)],
-                    n_inv,
-                    n_res,
-                    dp,
-                    shape,
-                    ess_ticks,
-                    seed=s * 1000 + r,
-                    gate_override_a=ov_inv,
-                    gate_override_b=ov_res,
-                )
+                if not (valid_seed_flags[(inv_name, s)] and valid_seed_flags[(res_name, s)]):
+                    res = {
+                        "status": "invalid_invariants",
+                        "reason": f"Inv_ok={valid_seed_flags[(inv_name, s)]}|Res_ok={valid_seed_flags[(res_name, s)]}",
+                        "init_share_a": float(n_inv / max(1, n_inv + n_res)),
+                        "nA": None,
+                        "nB": None,
+                        "shA": None,
+                        "win_a": None,
+                        "expanded_over_init": None,
+                        "abs_rr": None,
+                        "step_rel_rr": None,
+                        "invariants_ok": False,
+                    }
+                else:
+                    res = _run_pair_duel(
+                        states[(inv_name, s)],
+                        states[(res_name, s)],
+                        n_inv,
+                        n_res,
+                        dp,
+                        shape,
+                        ess_ticks,
+                        seed=s * 1000 + r,
+                        gate_override_a=ov_inv,
+                        gate_override_b=ov_res,
+                    )
                 if res["abs_rr"] is not None:
                     rr_p3_list.append(float(res["abs_rr"]))
                 if res["invariants_ok"] is not None:
@@ -407,17 +420,21 @@ def main() -> None:
         cparams, _ = cond_map[cname]
         rows = []
         for s in seeds:
+            if not valid_seed_flags[(cname, s)]:
+                rows.append({"seed": s, "grazers_present": False, "invariants_ok": False})
+                continue
             ev = evaluate_visual_counterfactuals(
                 states[(cname, s)], cparams, shape, seed=s, max_per_group=max_probe
             )
             g = ev["groups"].get("evolved_grazers")
             if g is None:
-                rows.append({"seed": s, "grazers_present": False})
+                rows.append({"seed": s, "grazers_present": False, "invariants_ok": True})
             else:
                 rows.append(
                     {
                         "seed": s,
                         "grazers_present": True,
+                        "invariants_ok": True,
                         "n_grazers_probed": int(g["n"]),
                         "void_thrust": float(g["void_baseline"]["thrust"]),
                         "delta_thrust_rd": float(g["orthokinesis"]["delta_thrust_rich_minus_desert"]),
@@ -427,7 +444,7 @@ def main() -> None:
                         "hue_opp_tb": float(g["hue_probe"]["rel_sz_-0.25"]["opposite_minus_own_turn_bias"]),
                     }
                 )
-        present_rows = [r for r in rows if r["grazers_present"]]
+        present_rows = [r for r in rows if r["grazers_present"] and r["invariants_ok"]]
         pooled = (
             {k: float(np.mean([r[k] for r in present_rows])) for k in probe_keys}
             if present_rows

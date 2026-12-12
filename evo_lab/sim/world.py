@@ -9,6 +9,7 @@ from evo_lab.sim.config import SimParams, WorldShape
 from evo_lab.sim.state import (
     StepStats,
     WorldState,
+    effective_obs_channel_multipliers,
     effective_sensor_gates,
     max_internal_energy,
     structural_energy,
@@ -305,30 +306,28 @@ def build_observations(
     prop_obs = jnp.stack([e_frac, speed, bias], axis=-1)  # [N, 3]
 
     obs = jnp.concatenate([env_obs, vision_obs, prop_obs], axis=-1)
-    g_raw = effective_sensor_gates(state.sensor_gates, params)
-    g_obs = jnp.concatenate(
-        [
-            g_raw[:, 0:1],
-            jnp.repeat(g_raw[:, 1:2], 2, axis=-1),
-            jnp.repeat(g_raw[:, 2:3], 6, axis=-1),
-            jnp.repeat(g_raw[:, 3:4], 12, axis=-1),
-            jnp.ones((n_max, 3), dtype=jnp.float32),
-        ],
-        axis=-1,
-    )
-    obs = obs * g_obs
-    m_res = jnp.array([1.0] * 3 + [0.0] * 18 + [1.0] * 3, dtype=jnp.float32)
-    m_vis = jnp.array([0.0] * 9 + [1.0] * 12 + [1.0] * 3, dtype=jnp.float32)
-    m_orth = jnp.array([1.0] + [0.0] * 20 + [1.0] * 3, dtype=jnp.float32)
-    obs = jnp.where(params.obs_channel_mask == 1, obs * m_res[None, :], obs)
-    obs = jnp.where(params.obs_channel_mask == 2, obs * m_vis[None, :], obs)
-    obs = jnp.where(params.obs_channel_mask == 3, obs * m_orth[None, :], obs)
-    obs = jnp.where(
-        params.sensor_blind == 1,
-        jnp.concatenate([jnp.zeros((n_max, 21), dtype=jnp.float32), prop_obs], axis=-1),
-        obs,
-    )
+    obs = obs * effective_obs_channel_multipliers(state.sensor_gates, params)
     return jnp.where(state.alive[:, None], obs, 0.0)
+
+
+def compute_state_observations(
+    state: WorldState,
+    params: SimParams,
+    shape: WorldShape,
+) -> jnp.ndarray:
+    """Compute exact [N, 24] observations from WorldState using periodic pairwise geometry."""
+    w = shape.world_size
+    dx = state.pos[None, :, 0] - state.pos[:, None, 0]
+    dy = state.pos[None, :, 1] - state.pos[:, None, 1]
+    dx = dx - w * jnp.round(dx / w)
+    dy = dy - w * jnp.round(dy / w)
+    dist2 = dx * dx + dy * dy
+    dist = jnp.sqrt(jnp.maximum(dist2, 1e-8))
+    fwd_x = jnp.cos(state.heading)
+    fwd_y = jnp.sin(state.heading)
+    cos_rel = (dx * fwd_x[:, None] + dy * fwd_y[:, None]) / dist
+    sin_rel = (-dx * fwd_y[:, None] + dy * fwd_x[:, None]) / dist
+    return build_observations(state, params, shape, dx, dy, dist, cos_rel, sin_rel)
 
 
 def step_world(
@@ -545,13 +544,13 @@ def step_world(
         state.toxin_gene[target_idx],
         0.0,
     )
-    raw_poison = params.toxin_damage_coeff * victim_toxin * (extracted_by_attacker + meat_share)
+    raw_poison = jnp.maximum(0.0, params.toxin_damage_coeff) * victim_toxin * (extracted_by_attacker + meat_share)
     energy_before_poison = energy
     already_dying = state.alive & (killed_by_bite | starved_by_cost | (energy_before_poison <= 0.0))
     poison_reached_threshold = (
         state.alive
         & (params.evolve_toxin == 1)
-        & (raw_poison > 1e-6)
+        & (raw_poison > 0.0)
         & (raw_poison >= jnp.maximum(0.0, energy_before_poison))
     )
     actual_poison = jnp.where(
@@ -559,7 +558,7 @@ def step_world(
         jnp.minimum(jnp.maximum(0.0, energy_before_poison), raw_poison),
         0.0,
     )
-    killed_solely_by_poison = poison_reached_threshold & (~already_dying) & (actual_poison > 1e-6)
+    killed_solely_by_poison = poison_reached_threshold & (~already_dying) & (actual_poison > 0.0)
     killed_overlap_poison = poison_reached_threshold & already_dying
     energy = energy_before_poison - actual_poison
     heat_step = heat_step + jnp.sum(actual_poison)
@@ -657,8 +656,18 @@ def step_world(
     child_body = jnp.stack([child_size, child_alpha, child_repro, child_hue], axis=-1)
     child_struct = structural_energy(child_size, params)
 
+    ext_len = (shape.obs_dim - 3) * shape.hidden_dim
+    base_rate = jnp.clip(jnp.float32(params.mutation_rate_brain), 0.0, 1.0)
+    ext_rate = jnp.clip(jnp.float32(params.ext_input_mutation_rate), 0.0, 1.0)
+    use_ext_override = jnp.float32(params.ext_input_mutation_rate) >= 0.0
+    param_idx = jnp.arange(brain_weights_dim, dtype=jnp.int32)
+    p_mut = jnp.where(
+        use_ext_override & (param_idx < ext_len),
+        ext_rate,
+        base_rate,
+    )
     mut_mask = jax.random.bernoulli(
-        k_mut_mask, p=params.mutation_rate_brain, shape=(n_max, brain_weights_dim)
+        k_mut_mask, p=p_mut[None, :], shape=(n_max, brain_weights_dim)
     ).astype(jnp.float32)
     brain_noise = jax.random.normal(
         k_mut_brain, (n_max, n_params), dtype=jnp.float32

@@ -83,3 +83,31 @@ def effective_sensor_gates(gates: jnp.ndarray, params) -> jnp.ndarray:
     dz = jnp.clip(jnp.float32(params.sensor_gate_deadzone), 0.0, 0.95)
     active = jnp.where(gates <= dz, 0.0, (gates - dz) / jnp.maximum(1e-6, 1.0 - dz))
     return jnp.where(params.evolve_sensor_gates == 1, active, jnp.ones_like(gates))
+
+
+def effective_obs_channel_multipliers(gates: jnp.ndarray, params) -> jnp.ndarray:
+    """Compute exact per-agent [N, 24] observation multipliers from gates, group scales, masks, and blindness."""
+    n = gates.shape[0]
+    g_raw = effective_sensor_gates(gates, params)
+    s_ortho = jnp.float32(getattr(params, "obs_scale_ortho", 1.0))
+    s_grad = jnp.float32(getattr(params, "obs_scale_grad", 1.0))
+    s_chem = jnp.float32(getattr(params, "obs_scale_chem", 1.0))
+    s_vis = jnp.float32(getattr(params, "obs_scale_vis", 1.0))
+    g_obs = jnp.concatenate(
+        [
+            g_raw[:, 0:1] * s_ortho,
+            jnp.repeat(g_raw[:, 1:2] * s_grad, 2, axis=-1),
+            jnp.repeat(g_raw[:, 2:3] * s_chem, 6, axis=-1),
+            jnp.repeat(g_raw[:, 3:4] * s_vis, 12, axis=-1),
+            jnp.ones((n, 3), dtype=jnp.float32),
+        ],
+        axis=-1,
+    )
+    m_res = jnp.array([1.0] * 3 + [0.0] * 18 + [1.0] * 3, dtype=jnp.float32)
+    m_vis = jnp.array([0.0] * 9 + [1.0] * 12 + [1.0] * 3, dtype=jnp.float32)
+    m_orth = jnp.array([1.0] + [0.0] * 20 + [1.0] * 3, dtype=jnp.float32)
+    m_blind = jnp.array([0.0] * 21 + [1.0] * 3, dtype=jnp.float32)
+    g_obs = jnp.where(params.obs_channel_mask == 1, g_obs * m_res[None, :], g_obs)
+    g_obs = jnp.where(params.obs_channel_mask == 2, g_obs * m_vis[None, :], g_obs)
+    g_obs = jnp.where(params.obs_channel_mask == 3, g_obs * m_orth[None, :], g_obs)
+    return jnp.where(params.sensor_blind == 1, g_obs * m_blind[None, :], g_obs)

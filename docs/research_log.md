@@ -1435,3 +1435,10 @@ Cycle 24 在 `3` 粒种子 `[1601..1603]` 上看到 `mid_cost0005`（`init=0.5, 
 2. **统一门控生效函数的低增益防伪**：`evo_lab/analysis/metrics.py` 改为直接调用 `evo_lab.sim.state.effective_sensor_gates`，并单列基因原值 `raw_gate_vis_mean`，使 `evolve_sensor_gates=0, init_sensor_gate=0.2308` 时指标如实暴露内核增益仍为 `1.0`（待 28A 使用 `evolve_sensor_gates=1, mutation_std_gate=0.0, deadzone=0.0` 实施固定低增益）。
 3. **极端扣费精确浮点闭合、中毒因果归因与营养级真实同化流**：`evo_lab/sim/world.py` 对 `starved_by_cost` 分支精确赋值 `-struct_e` 消除极端扣费下 `-1.9e-6` 残余负尸热；区分仅由当步毒损致死（`poison_deaths`）与已因咬杀/耗竭垂死重叠触发阈值（`poison_deaths_overlap`、`poison_threshold_hits`）；新增 `predator_assim_flow` 与 `predator_on_grazer_assim`，令 `trophic_bimodal_strict` 排除无捕食者参与的食草互咬假阳性；`check_physical_invariants` 同步校验 `step_rel < tol` 与全分项有限性。
 4. **调度与缺测口径修正**：`evo_lab/run.py` 按 `metric_interval` 与 `frame_interval` 截断步长以确保非整除 `chunk_size` 不跨过任何计划输出点；`run_cycle28/30.py` 对 `not_evaluable` 对局如实置 `abs_rr=None, invariants_ok=None, wins_over_evaluable=None`，并将 `trophic_loss` 与 `clade_double_extinction` 单列。
+
+### 四、R8–R10 补齐与方向一 `Cycle 28A` 实验仪器就绪记录
+
+在 P0.1 二次复审基础上完成 `R8`–`R10` 全部基础设施加固并实装 **方向一 `Cycle 28A` 机制分解脚本**（纯本地验证，仍未启动 Colab T4）：
+1. **失败样本严厉隔离（`R8`）与完整校验器（`R9`）**：`experiment_utils.check_physical_invariants` 改为对 `StepStats` 全部字段自动遍历有限性校验并检查 `min(poison_dmg) >= -1e-9`；`summarize_duels_strict` 与各实验脚本强制阻止任何 `invariants_ok=False` 的训练种子或对局进入对抗、探针或均值估计。
+2. **共享代码摘要与强制哈希（`R10`）**：将 `run_or_load_tox_seed` 与 `predator_aposematism_probe` 迁移至 `evo_lab/analysis/tox_eval.py` 纳入包级代码摘要，`_verify_meta_and_ckpt` 强制要求并重算核心指纹及 `ckpt_sha256`；并补修 `5e-7` 微弱剩余内能下独立毒死边界与 `toxin_damage_coeff` 负值防御。
+3. **方向一 `Cycle 28A` 机制拆解就绪（`scripts/run_cycle28a.py`）**：统一在零感官税下构造 8 组正交对照——`full_raw`、`full_normalized`（由独立校准种子 `[82001..82005]` 标定 `obs_scale_ortho/grad/vis` 使第一层 `RMS(x_res W_res) == RMS(x_vis W_vis) = 0.15`）、`full_low_gain`（精确匹配初值 `(0.5-0.35)/0.65 = 0.23076923`）、`full_mutation_matched`（通过内核参数 `ext_input_mutation_rate = 0.15/21` 仅把外感权重 `w_in[0:21]` 突变数匹配到 `ortho_only` 水平而不改动本体/循环/输出层突变率）、`continuous_gate_matched`、`deadzone_gate`、`blind` 与 `ortho_only`，并在跑批前自动审计各组有效增益、`RMS(x_g W_g)`、分层实测突变数及亲子动作扰动，混战采用按个体有效权重烘焙后的同场镜像配对。待 Astra 核验 8 组物理处理后启动小预算 T4 预跑。

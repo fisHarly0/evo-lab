@@ -8,7 +8,11 @@ from scipy import stats
 
 from evo_lab.sim.brain import forward_brain
 from evo_lab.sim.config import SimParams, WorldShape
-from evo_lab.sim.state import WorldState, effective_sensor_gates, max_internal_energy
+from evo_lab.sim.state import (
+    WorldState,
+    effective_obs_channel_multipliers,
+    max_internal_energy,
+)
 from evo_lab.sim.world import _sample_grid_bilinear
 
 
@@ -49,17 +53,7 @@ def _rollout_isolated_agents(
     Returns actions [M, horizon, 5].
     """
     m = weights.shape[0]
-    g_raw = effective_sensor_gates(jnp.asarray(gates, dtype=jnp.float32), params)
-    g_obs = jnp.concatenate(
-        [
-            g_raw[:, 0:1],
-            jnp.repeat(g_raw[:, 1:2], 2, axis=-1),
-            jnp.repeat(g_raw[:, 2:3], 6, axis=-1),
-            jnp.repeat(g_raw[:, 3:4], 12, axis=-1),
-            jnp.ones((m, 3), dtype=jnp.float32),
-        ],
-        axis=-1,
-    )
+    g_obs = effective_obs_channel_multipliers(jnp.asarray(gates, dtype=jnp.float32), params)
     w = shape.world_size
     g = shape.grid_size
     center = jnp.array([w * 0.5, w * 0.5], dtype=jnp.float32)
@@ -111,14 +105,6 @@ def _rollout_isolated_agents(
             axis=-1,
         )
         obs = obs * g_obs
-        m_res = jnp.array([1.0] * 3 + [0.0] * 18 + [1.0] * 3, dtype=jnp.float32)
-        m_vis = jnp.array([0.0] * 9 + [1.0] * 12 + [1.0] * 3, dtype=jnp.float32)
-        m_orth = jnp.array([1.0] + [0.0] * 20 + [1.0] * 3, dtype=jnp.float32)
-        m_blind = jnp.array([0.0] * 21 + [1.0] * 3, dtype=jnp.float32)
-        obs = jnp.where(params.obs_channel_mask == 1, obs * m_res[None, :], obs)
-        obs = jnp.where(params.obs_channel_mask == 2, obs * m_vis[None, :], obs)
-        obs = jnp.where(params.obs_channel_mask == 3, obs * m_orth[None, :], obs)
-        obs = jnp.where(params.sensor_blind == 1, obs * m_blind[None, :], obs)
 
         h_in = jnp.where(params.memoryless_brain == 1, jnp.zeros_like(hidden), hidden)
         actions, hidden_next = jax.vmap(
